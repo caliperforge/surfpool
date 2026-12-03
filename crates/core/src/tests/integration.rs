@@ -9935,6 +9935,284 @@ async fn test_token2022_freeze_thaw(test_type: TestType) {
     println!("✓ All freeze/thaw operations work correctly!");
 }
 
+async fn send_legacy_transaction(
+    svm_locker: &SurfnetSvmLocker,
+    instructions: &[Instruction],
+    signers: &[&Keypair],
+) -> TransactionStatusEvent {
+    let recent_blockhash = svm_locker.with_svm_reader(|svm| svm.latest_blockhash());
+    let message =
+        Message::new_with_blockhash(instructions, Some(&signers[0].pubkey()), &recent_blockhash);
+    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(message), signers).unwrap();
+    let (status_tx, status_rx) = crossbeam_unbounded();
+    svm_locker
+        .process_transaction(&None, tx, status_tx, false, true)
+        .await
+        .unwrap();
+    status_rx.recv().unwrap()
+}
+
+fn set_mint_test_context(test_type: TestType) -> (SurfnetSvmLocker, RunloopContext) {
+    let (svm_instance, _simnet_events_rx, _geyser_events_rx) = test_type.initialize_svm();
+    let svm_locker = SurfnetSvmLocker::new(svm_instance);
+    let (simnet_cmd_tx, _simnet_cmd_rx) = crossbeam_unbounded::<SimnetCommand>();
+    let (plugin_commands_tx, _plugin_commands_rx) = crossbeam_channel::unbounded::<PluginCommand>();
+    let runloop_context = RunloopContext {
+        id: None,
+        svm_locker: svm_locker.clone(),
+        simnet_commands_tx: simnet_cmd_tx,
+        remote_rpc_client: None,
+        rpc_config: RpcConfig::default(),
+        cheatcode_config: CheatcodeConfig::new(),
+        plugin_commands_tx,
+    };
+    (svm_locker, runloop_context)
+}
+
+/// A Token-2022 mint written by `surfnet_setMint` accepts real `mint_to` and `transfer_checked`.
+#[test_case(TestType::sqlite(); "with on-disk sqlite db")]
+#[test_case(TestType::in_memory(); "with in-memory sqlite db")]
+#[test_case(TestType::no_db(); "with no db")]
+#[cfg_attr(feature = "postgres", test_case(TestType::postgres(); "with postgres db"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_mint_token2022_mint_accepts_mint_to_and_transfer_checked(test_type: TestType) {
+    use spl_associated_token_account_interface::{
+        address::get_associated_token_address_with_program_id,
+        instruction::create_associated_token_account,
+    };
+    use spl_token_2022_interface::{
+        instruction::{mint_to, transfer_checked},
+        state::{Account as TokenAccountState, Mint},
+    };
+    use surfpool_types::types::{MintUpdate, SetSomeAccount};
+
+    let rpc_server = SurfnetCheatcodesRpc::empty();
+    let (svm_locker, runloop_context) = set_mint_test_context(test_type);
+    let token_program = spl_token_2022_interface::id();
+    let authority = Keypair::new();
+    let recipient = Pubkey::new_unique();
+    let mint = Pubkey::new_unique();
+    let decimals = 6u8;
+
+    svm_locker
+        .airdrop(&authority.pubkey(), 10 * LAMPORTS_PER_SOL)
+        .unwrap()
+        .unwrap();
+
+    rpc_server
+        .set_mint(
+            Some(runloop_context),
+            mint.to_string(),
+            MintUpdate {
+                decimals: Some(decimals),
+                mint_authority: Some(SetSomeAccount::Account(authority.pubkey().to_string())),
+                ..Default::default()
+            },
+            Some(token_program.to_string()),
+        )
+        .await
+        .expect("setMint should succeed");
+
+    let authority_ata =
+        get_associated_token_address_with_program_id(&authority.pubkey(), &mint, &token_program);
+    let recipient_ata =
+        get_associated_token_address_with_program_id(&recipient, &mint, &token_program);
+
+    let mint_amount = 1_000_000u64;
+    let status = send_legacy_transaction(
+        &svm_locker,
+        &[
+            create_associated_token_account(
+                &authority.pubkey(),
+                &authority.pubkey(),
+                &mint,
+                &token_program,
+            ),
+            create_associated_token_account(&authority.pubkey(), &recipient, &mint, &token_program),
+            mint_to(
+                &token_program,
+                &mint,
+                &authority_ata,
+                &authority.pubkey(),
+                &[],
+                mint_amount,
+            )
+            .unwrap(),
+        ],
+        &[&authority],
+    )
+    .await;
+    assert!(
+        matches!(status, TransactionStatusEvent::Success(_)),
+        "ATA creation and mint_to should succeed, got {status:?}"
+    );
+
+    let transfer_amount = 250_000u64;
+    let status = send_legacy_transaction(
+        &svm_locker,
+        &[transfer_checked(
+            &token_program,
+            &authority_ata,
+            &mint,
+            &recipient_ata,
+            &authority.pubkey(),
+            &[],
+            transfer_amount,
+            decimals,
+        )
+        .unwrap()],
+        &[&authority],
+    )
+    .await;
+    assert!(
+        matches!(status, TransactionStatusEvent::Success(_)),
+        "transfer_checked should succeed, got {status:?}"
+    );
+
+    let data = |address: &Pubkey| {
+        svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(address).unwrap())
+            .unwrap()
+            .data
+    };
+    let amount = |address: &Pubkey| {
+        StateWithExtensions::<TokenAccountState>::unpack(&data(address))
+            .unwrap()
+            .base
+            .amount
+    };
+    assert_eq!(amount(&authority_ata), mint_amount - transfer_amount);
+    assert_eq!(amount(&recipient_ata), transfer_amount);
+    assert_eq!(
+        StateWithExtensions::<Mint>::unpack(&data(&mint))
+            .unwrap()
+            .base
+            .supply,
+        mint_amount
+    );
+}
+
+/// Only the confidential authority `surfnet_setMint` writes can approve a confidential account.
+#[test_case(TestType::sqlite(); "with on-disk sqlite db")]
+#[test_case(TestType::in_memory(); "with in-memory sqlite db")]
+#[test_case(TestType::no_db(); "with no db")]
+#[cfg_attr(feature = "postgres", test_case(TestType::postgres(); "with postgres db"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_mint_confidential_authority_approves_account(test_type: TestType) {
+    use spl_associated_token_account_interface::address::get_associated_token_address_with_program_id;
+    use spl_token_2022_interface::{
+        extension::confidential_transfer::{ConfidentialTransferAccount, instruction::approve_account},
+        state::Account as TokenAccountState,
+    };
+    use surfpool_types::types::{
+        ConfidentialTransferAccountUpdate, ConfidentialTransferMintUpdate, MintUpdate,
+        TokenAccountUpdate,
+    };
+
+    let rpc_server = SurfnetCheatcodesRpc::empty();
+    let (svm_locker, runloop_context) = set_mint_test_context(test_type);
+    let token_program = spl_token_2022_interface::id();
+    let authority = Keypair::new();
+    let stranger = Keypair::new();
+    let owner = Keypair::new();
+    let mint = Pubkey::new_unique();
+
+    for payer in [&authority, &stranger] {
+        svm_locker
+            .airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL)
+            .unwrap()
+            .unwrap();
+    }
+
+    rpc_server
+        .set_mint(
+            Some(runloop_context.clone()),
+            mint.to_string(),
+            MintUpdate {
+                confidential: Some(ConfidentialTransferMintUpdate {
+                    authority: Some(Some(authority.pubkey().to_string())),
+                    auto_approve_new_accounts: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Some(token_program.to_string()),
+        )
+        .await
+        .expect("setMint should succeed");
+
+    let token_account =
+        get_associated_token_address_with_program_id(&owner.pubkey(), &mint, &token_program);
+    let signature = crate::types::confidential_key_signature(&owner, &token_account);
+    let keys = rpc_server
+        .derive_confidential_keys(Some(runloop_context.clone()), signature)
+        .expect("deriveConfidentialKeys should succeed")
+        .value;
+    rpc_server
+        .set_token_account(
+            Some(runloop_context),
+            owner.pubkey().to_string(),
+            mint.to_string(),
+            TokenAccountUpdate {
+                confidential: Some(ConfidentialTransferAccountUpdate {
+                    elgamal_pubkey: keys.elgamal_pubkey,
+                    aes_key: Some(keys.aes_key),
+                    approved: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Some(token_program.to_string()),
+        )
+        .await
+        .expect("setTokenAccount should succeed");
+
+    let approved = || {
+        let data = svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&token_account).unwrap())
+            .unwrap()
+            .data;
+        bool::from(
+            StateWithExtensions::<TokenAccountState>::unpack(&data)
+                .unwrap()
+                .get_extension::<ConfidentialTransferAccount>()
+                .unwrap()
+                .approved,
+        )
+    };
+    let approve_signed_by = |signer: &Keypair| {
+        approve_account(
+            &token_program,
+            &token_account,
+            &mint,
+            &signer.pubkey(),
+            &[],
+        )
+        .unwrap()
+    };
+    assert!(!approved(), "the account should start unapproved");
+
+    let status =
+        send_legacy_transaction(&svm_locker, &[approve_signed_by(&stranger)], &[&stranger]).await;
+    assert!(
+        matches!(
+            status,
+            TransactionStatusEvent::SimulationFailure(_)
+                | TransactionStatusEvent::ExecutionFailure(_)
+        ),
+        "approval by a stranger should fail, got {status:?}"
+    );
+    assert!(!approved(), "a failed approval should leave the account unapproved");
+
+    let status =
+        send_legacy_transaction(&svm_locker, &[approve_signed_by(&authority)], &[&authority]).await;
+    assert!(
+        matches!(status, TransactionStatusEvent::Success(_)),
+        "approval by the confidential authority should succeed, got {status:?}"
+    );
+    assert!(approved(), "the authority's approval should mark the account approved");
+}
+
 use std::sync::Once;
 
 static INIT_LOGGER: Once = Once::new();

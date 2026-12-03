@@ -20,7 +20,8 @@ templateId: string,
  */
 values: Record<string, unknown>, 
 /**
- * Relative slot when this override should be applied (1 = 400ms after registration)
+ * Slot offset from the scenario's base slot (0 = the base slot itself, by default the next
+ * slot the surfnet produces; a slot lasts the surfnet's configured slot time, 250ms by default)
  */
 scenarioRelativeSlot: number | bigint, 
 /**

@@ -2,10 +2,7 @@ use jsonrpc_core::Result;
 use jsonrpc_derive::rpc;
 use solana_client::{
     rpc_config::{RpcBlockProductionConfig, RpcContextConfig},
-    rpc_custom_error::RpcCustomError,
-    rpc_response::{
-        RpcBlockProduction, RpcInflationGovernor, RpcInflationRate, RpcResponseContext,
-    },
+    rpc_response::{RpcBlockProduction, RpcInflationGovernor, RpcInflationRate},
 };
 use solana_clock::Slot;
 use solana_commitment_config::CommitmentConfig;
@@ -467,18 +464,7 @@ impl BankData for SurfpoolBankDataRpc {
         let svm_locker = meta.get_svm_locker()?;
         let config = config.unwrap_or_default();
 
-        let committed_slot =
-            svm_locker.get_slot_for_commitment(&config.commitment.unwrap_or_default());
-
-        // validate minContextSlot if provided
-        if let Some(min_context_slot) = config.min_context_slot {
-            if committed_slot < min_context_slot {
-                return Err(RpcCustomError::MinContextSlotNotReached {
-                    context_slot: min_context_slot,
-                }
-                .into());
-            }
-        }
+        svm_locker.read_slot(config.commitment, config.min_context_slot)?;
 
         Ok(SURFPOOL_IDENTITY_PUBKEY.to_string())
     }
@@ -524,12 +510,26 @@ impl BankData for SurfpoolBankDataRpc {
         config: Option<RpcBlockProductionConfig>,
     ) -> Result<RpcResponse<RpcBlockProduction>> {
         meta.with_svm_reader(|svm_reader| {
-            let current_slot = svm_reader.get_latest_absolute_slot();
-            let epoch_info = &svm_reader.latest_epoch_info;
+            let read = svm_reader.read_slot(config.as_ref().and_then(|c| c.commitment), None)?;
+            let current_slot = read.slot();
+            let epoch_info = read.epoch_info(svm_reader);
 
             let (first_slot, last_slot) = if let Some(ref config) = config {
                 if let Some(ref range) = config.range {
-                    (range.first_slot, range.last_slot.unwrap_or(current_slot))
+                    let first_slot = range.first_slot;
+                    let last_slot = range.last_slot.unwrap_or(current_slot);
+                    // Same checks and messages as Agave's getBlockProduction.
+                    if last_slot < first_slot {
+                        return Err(jsonrpc_core::Error::invalid_params(format!(
+                            "lastSlot, {last_slot}, cannot be less than firstSlot, {first_slot}"
+                        )));
+                    }
+                    if last_slot > current_slot {
+                        return Err(jsonrpc_core::Error::invalid_params(format!(
+                            "lastSlot, {last_slot}, is too large; max {current_slot}"
+                        )));
+                    }
+                    (first_slot, last_slot)
                 } else {
                     let epoch_start_slot = epoch_info.absolute_slot - epoch_info.slot_index;
                     (epoch_start_slot, current_slot)
@@ -539,19 +539,15 @@ impl BankData for SurfpoolBankDataRpc {
                 (epoch_start_slot, current_slot)
             };
 
-            RpcResponse {
-                context: RpcResponseContext::new(current_slot),
-                value: RpcBlockProduction {
-                    // Empty HashMap - no validator block production data in simulation
-                    by_identity: std::collections::HashMap::new(),
-                    range: solana_client::rpc_response::RpcBlockProductionRange {
-                        first_slot,
-                        last_slot,
-                    },
+            Ok(read.respond(RpcBlockProduction {
+                // Empty HashMap - no validator block production data in simulation
+                by_identity: std::collections::HashMap::new(),
+                range: solana_client::rpc_response::RpcBlockProductionRange {
+                    first_slot,
+                    last_slot,
                 },
-            }
-        })
-        .map_err(Into::into)
+            }))
+        })?
     }
 }
 
@@ -592,12 +588,13 @@ mod tests {
             "Valid slot range"
         );
 
-        // test with custom range
+        // test with custom range, ending at the current slot
+        let current_slot = result.context.slot;
         let config = Some(RpcBlockProductionConfig {
             identity: None,
             range: Some(RpcBlockProductionConfigRange {
-                first_slot: 100,
-                last_slot: Some(200),
+                first_slot: 0,
+                last_slot: Some(current_slot),
             }),
             commitment: None,
         });
@@ -607,9 +604,60 @@ mod tests {
             .get_block_production(Some(setup.context), config)
             .unwrap();
 
-        assert_eq!(result2.value.range.first_slot, 100);
-        assert_eq!(result2.value.range.last_slot, 200);
+        assert_eq!(result2.value.range.first_slot, 0);
+        assert_eq!(result2.value.range.last_slot, current_slot);
         assert!(result2.value.by_identity.is_empty());
+    }
+
+    #[test]
+    fn test_get_block_production_rejects_invalid_range() {
+        let setup = TestSetup::new(SurfpoolBankDataRpc);
+        let current_slot = setup
+            .rpc
+            .get_block_production(Some(setup.context.clone()), None)
+            .unwrap()
+            .context
+            .slot;
+        let range = |first_slot, last_slot| {
+            Some(RpcBlockProductionConfig {
+                identity: None,
+                range: Some(RpcBlockProductionConfigRange {
+                    first_slot,
+                    last_slot,
+                }),
+                commitment: None,
+            })
+        };
+
+        // lastSlot before firstSlot
+        let err = setup
+            .rpc
+            .get_block_production(Some(setup.context.clone()), range(10, Some(5)))
+            .unwrap_err();
+        assert_eq!(err.code, jsonrpc_core::ErrorCode::InvalidParams);
+        assert_eq!(
+            err.message,
+            "lastSlot, 5, cannot be less than firstSlot, 10"
+        );
+
+        // lastSlot past the current slot
+        let too_large = current_slot + 1;
+        let err = setup
+            .rpc
+            .get_block_production(Some(setup.context.clone()), range(0, Some(too_large)))
+            .unwrap_err();
+        assert_eq!(err.code, jsonrpc_core::ErrorCode::InvalidParams);
+        assert_eq!(
+            err.message,
+            format!("lastSlot, {too_large}, is too large; max {current_slot}")
+        );
+
+        // firstSlot past the current slot with no lastSlot
+        let err = setup
+            .rpc
+            .get_block_production(Some(setup.context), range(current_slot + 1, None))
+            .unwrap_err();
+        assert_eq!(err.code, jsonrpc_core::ErrorCode::InvalidParams);
     }
 
     #[test]
@@ -682,7 +730,7 @@ mod tests {
             .get_minimum_balance_for_rent_exemption(Some(setup.context), 0, None)
             .unwrap();
 
-        assert_eq!(rent, 890880)
+        assert_eq!(rent, 650_240);
     }
 
     #[tokio::test(flavor = "multi_thread")]

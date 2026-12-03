@@ -4,18 +4,17 @@ use std::{
     time::SystemTime,
 };
 
-use bincode::serialized_size;
 use crossbeam_channel::{Receiver, Sender};
 use itertools::Itertools;
 use litesvm::types::{
     FailedTransactionMetadata, SimulatedTransactionInfo, TransactionMetadata, TransactionResult,
 };
-use solana_account::{Account, ReadableAccount};
+use solana_account::{Account, ReadableAccount, state_traits::StateMut};
 use solana_account_decoder::{
     UiAccount, UiAccountEncoding, UiDataSliceConfig,
     parse_account_data::AccountAdditionalDataV3,
     parse_bpf_loader::{BpfUpgradeableLoaderAccountType, UiProgram, parse_bpf_upgradeable_loader},
-    parse_token::{UiTokenAmount, real_number_string_trimmed},
+    parse_token::token_amount_to_ui_amount_v3,
 };
 use solana_address_lookup_table_interface::state::AddressLookupTable;
 use solana_client::{
@@ -27,13 +26,14 @@ use solana_client::{
     rpc_filter::RpcFilterType,
     rpc_request::{MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT, TokenAccountsFilter},
     rpc_response::{
-        RpcAccountBalance, RpcConfirmedTransactionStatusWithSignature, RpcKeyedAccount,
-        RpcLogsResponse, RpcTokenAccountBalance,
+        RpcAccountBalance, RpcBlockUpdate, RpcConfirmedTransactionStatusWithSignature,
+        RpcKeyedAccount, RpcLogsResponse, RpcTokenAccountBalance,
     },
 };
 use solana_clock::{Clock, Slot, UnixTimestamp};
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use solana_epoch_info::EpochInfo;
+use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
 use solana_loader_v3_interface::{get_program_data_address, state::UpgradeableLoaderState};
 use solana_message::{
@@ -52,6 +52,7 @@ use solana_transaction_status::{
     TransactionTokenBalance, UiConfirmedBlock, UiTransactionEncoding,
     VersionedTransactionWithStatusMeta, extract_and_fmt_memos,
 };
+use spl_token_2022_interface::generic_token_account::GenericTokenAccount;
 use surfpool_types::{
     AccountSnapshot, ComputeUnitsEstimationResult, ExecutionCapture, ExportSnapshotConfig, Idl,
     KeyedProfileResult, ProfileResult, RpcProfileResultConfig, RunbookExecutionStatusReport,
@@ -65,8 +66,10 @@ use uuid::Uuid;
 
 use super::{
     AccountFactory, AccountSource, CoupledAccount, GetAccountResult, GetTransactionResult,
-    GeyserEvent, LocalSignatureStatusOrSubscription, SignatureSubscriptionType, SurfnetSvm,
-    remote::SurfnetRemoteClient, svm::AccountUpdatePolicy,
+    GeyserEvent, GeyserTransactionEvent, LocalSignatureStatusOrSubscription,
+    SignatureSubscriptionType, SurfnetSvm,
+    remote::SurfnetRemoteClient,
+    svm::{AccountUpdatePolicy, ReadSlot},
 };
 use crate::{
     error::{AirdropError, SurfpoolError, SurfpoolResult},
@@ -80,24 +83,17 @@ use crate::{
         },
         utils::{convert_transaction_metadata_from_canonical, verify_pubkey},
     },
-    storage::StorageResult,
-    surfnet::FINALIZATION_SLOT_THRESHOLD,
     types::{
         GeyserAccountUpdate, OfflineAccountConfig, RemoteRpcResult, SurfnetTransactionStatus,
         TimeTravelConfig, TokenAccount, TransactionLoadedAddresses, TransactionWithStatusMeta,
     },
 };
 
-enum ProcessTransactionResult {
-    Success(TransactionMetadata),
-    SimulationFailure(FailedTransactionMetadata),
-    ExecutionFailure(FailedTransactionMetadata),
-}
-
 struct LocalTransactionLookup {
     result: GetTransactionResult,
     is_pending: bool,
     latest_absolute_slot: Slot,
+    finalized_slot: Slot,
 }
 
 pub struct SvmAccessContext<T> {
@@ -191,10 +187,10 @@ impl SurfnetSvmLocker {
     /// Explicitly shutdown the SVM, performing cleanup like WAL checkpoint for SQLite.
     /// This should be called before the application exits to ensure data is persisted.
     pub fn shutdown(&self) {
-        let read_lock = self.0.clone();
+        let write_lock = self.0.clone();
         tokio::task::block_in_place(move || {
-            let read_guard = read_lock.blocking_read();
-            read_guard.shutdown();
+            let mut write_guard = write_lock.blocking_write();
+            write_guard.shutdown();
         });
     }
 
@@ -218,7 +214,7 @@ impl SurfnetSvmLocker {
     /// slot, epoch info, and blockhash along with the closure's result.
     fn with_contextualized_svm_reader<T, F>(&self, reader: F) -> SvmAccessContext<T>
     where
-        F: Fn(&SurfnetSvm) -> T + Send + Sync,
+        F: FnOnce(&SurfnetSvm) -> T + Send + Sync,
         T: Send + 'static,
     {
         let read_lock = self.0.clone();
@@ -248,7 +244,11 @@ impl SurfnetSvmLocker {
         let write_lock = self.0.clone();
         tokio::task::block_in_place(move || {
             let mut write_guard = write_lock.blocking_write();
-            writer(&mut write_guard)
+            // Bump after the closure so a writer can compare against the revision it
+            // observed (e.g. a bundle commit checking its sandbox is not stale).
+            let result = writer(&mut write_guard);
+            write_guard.bump_state_revision();
+            result
         })
     }
 }
@@ -272,35 +272,21 @@ impl SurfnetSvmLocker {
             let some_genesis_hash = remote_client.get_genesis_hash().await.ok();
             (epoch_info, epoch_schedule, some_genesis_hash)
         };
+        let last_restart_slot = remote_client.get_last_restart_slot().await;
         epoch_info.transaction_count = None;
 
         self.with_svm_writer(move |svm_writer| {
             svm_writer.cached_genesis_hash = some_genesis_hash;
-            svm_writer.initialize(epoch_info, epoch_schedule);
-        });
-        Ok(())
+            svm_writer
+                .inner
+                .set_sysvar(&last_restart_slot.unwrap_or_default());
+            svm_writer.initialize(epoch_info, epoch_schedule)
+        })
     }
 }
 
 /// Functions for getting accounts from the underlying SurfnetSvm instance or remote client
 impl SurfnetSvmLocker {
-    /// Filters the downloaded account result to remove accounts owned by offline owners.
-    fn filter_downloaded_account_result(
-        requested_pubkey: &Pubkey,
-        result: GetAccountResult,
-        offline_owners: &[Pubkey],
-    ) -> GetAccountResult {
-        match result {
-            GetAccountResult::FoundAccount(_, account, _)
-            | GetAccountResult::FoundCoupledAccount((_, account), _, _)
-                if offline_owners.contains(&account.owner) =>
-            {
-                GetAccountResult::None(*requested_pubkey)
-            }
-            other => other,
-        }
-    }
-
     /// Re-checks local state after an asynchronous fetch, returning the local
     /// account when another writer won the race.
     fn resolve_account_after_fetch(
@@ -376,9 +362,9 @@ impl SurfnetSvmLocker {
             return Ok(GetAccountResult::None(pubkey));
         };
 
-        let offline_owners = Self::offline_account_owners(svm_writer);
+        let offline_owners = svm_writer.offline_account_owners();
         let fetched_account =
-            Self::filter_downloaded_account_result(&pubkey, fetched_account, &offline_owners);
+            SurfnetSvm::filter_downloaded_account_result(&pubkey, fetched_account, &offline_owners);
 
         if !fetched_account.is_none() {
             svm_writer.apply_account_update(
@@ -428,25 +414,6 @@ impl SurfnetSvmLocker {
             coupled,
             source,
         ))
-    }
-
-    fn offline_account_owners(svm_writer: &SurfnetSvm) -> Vec<Pubkey> {
-        svm_writer
-            .offline_accounts
-            .into_iter()
-            .unwrap_or_else(|e| {
-                warn!("Failed to iterate offline_accounts: {}", e);
-                Box::new(std::iter::empty())
-            })
-            .filter(|(_, config)| config.include_owned_accounts)
-            .filter_map(|(key, _)| match key.parse() {
-                Ok(pubkey) => Some(pubkey),
-                Err(e) => {
-                    warn!("Invalid pubkey in offline_accounts: {}: {}", key, e);
-                    None
-                }
-            })
-            .collect()
     }
 
     /// Retrieves a local account from the SVM cache, returning a contextualized result.
@@ -670,11 +637,25 @@ impl SurfnetSvmLocker {
         remote_client: Option<&SurfnetRemoteClient>,
         commitment_config: CommitmentConfig,
     ) -> SurfpoolResult<usize> {
+        self.load_snapshot_with_options(snapshot, remote_client, commitment_config, false)
+            .await
+    }
+
+    /// Loads a snapshot, optionally failing if any requested account cannot be installed.
+    /// Strict loading can partially install accounts before returning an error.
+    pub async fn load_snapshot_with_options(
+        &self,
+        snapshot: &BTreeMap<String, Option<AccountSnapshot>>,
+        remote_client: Option<&SurfnetRemoteClient>,
+        commitment_config: CommitmentConfig,
+        strict: bool,
+    ) -> SurfpoolResult<usize> {
         use std::str::FromStr;
 
         use base64::{Engine, prelude::BASE64_STANDARD};
 
         let mut loaded_count = 0;
+        let mut errors = Vec::new();
 
         // Separate accounts into those with data and those needing remote fetch
         // The boolean records whether an entry was fetched because a snapshot
@@ -687,6 +668,9 @@ impl SurfnetSvmLocker {
             let pubkey = match Pubkey::from_str(pubkey_str) {
                 Ok(pk) => pk,
                 Err(e) => {
+                    if strict {
+                        errors.push(format!("invalid snapshot pubkey '{}': {}", pubkey_str, e));
+                    }
                     self.with_svm_reader(|svm| {
                         svm.simnet_events_tx.warn(format!(
                             "Skipping invalid pubkey '{}' in snapshot: {}",
@@ -703,6 +687,12 @@ impl SurfnetSvmLocker {
                     let data = match BASE64_STANDARD.decode(&account_snapshot.data) {
                         Ok(d) => d,
                         Err(e) => {
+                            if strict {
+                                errors.push(format!(
+                                    "account '{}': invalid base64 data: {}",
+                                    pubkey_str, e
+                                ));
+                            }
                             self.with_svm_reader(|svm| {
                                 svm.simnet_events_tx.warn(format!(
                                     "Skipping account '{}': failed to decode base64 data: {}",
@@ -717,6 +707,12 @@ impl SurfnetSvmLocker {
                     let owner = match Pubkey::from_str(&account_snapshot.owner) {
                         Ok(pk) => pk,
                         Err(e) => {
+                            if strict {
+                                errors.push(format!(
+                                    "account '{}': invalid owner pubkey '{}': {}",
+                                    pubkey_str, account_snapshot.owner, e
+                                ));
+                            }
                             self.with_svm_reader(|svm| {
                                 svm.simnet_events_tx.warn(format!(
                                     "Skipping account '{}': invalid owner pubkey: {}",
@@ -742,6 +738,11 @@ impl SurfnetSvmLocker {
                     // Queue for remote fetch if client is available
                     if remote_client.is_some() {
                         pubkeys_to_fetch.push(pubkey);
+                    } else if strict {
+                        errors.push(format!(
+                            "account '{}': no upstream RPC configured for null snapshot entry",
+                            pubkey
+                        ));
                     }
                 }
             }
@@ -788,12 +789,23 @@ impl SurfnetSvmLocker {
                                     }
                                 }
                                 GetAccountResult::None(_) => {
-                                    // Account not found on remote, skip
+                                    if strict {
+                                        errors.push(format!(
+                                            "account '{}': absent from upstream RPC",
+                                            pubkey
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
                     Err(e) => {
+                        if strict {
+                            errors.push(format!(
+                                "upstream fetch failed for accounts {:?}: {}",
+                                pubkeys_to_fetch, e
+                            ));
+                        }
                         self.with_svm_reader(|svm| {
                             svm.simnet_events_tx
                                 .warn(format!("Failed to fetch some accounts from remote: {}", e));
@@ -805,24 +817,70 @@ impl SurfnetSvmLocker {
 
         accounts_to_load.sort_by_key(|(_, account, _)| snapshot_load_priority(account));
 
+        // Validate required upgradeable program dependencies against the live SVM after loading.
+        let accounts_to_validate: Vec<_> = if strict {
+            accounts_to_load
+                .iter()
+                .map(|(pubkey, account, _)| (*pubkey, account.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // Load all accounts into the SVM
         self.with_svm_writer(|svm| {
             let slot = svm.get_latest_absolute_slot();
 
             for (pubkey, account, fetched_from_remote) in accounts_to_load {
+                // Surfpool maintains LastRestartSlot and refuses account writes
+                // to it, but a snapshot is a datasource like any other: restore
+                // its value, as `initialize` does from a remote. Programs that
+                // check it (Phoenix halts on a mismatch) otherwise read 0 after
+                // an offline restore.
+                if pubkey == solana_sysvar::last_restart_slot::ID {
+                    match account.data.get(..8).map(|bytes| {
+                        u64::from_le_bytes(bytes.try_into().expect("8 bytes"))
+                    }) {
+                        Some(last_restart_slot) => {
+                            svm.inner.set_sysvar(
+                                &solana_sysvar::last_restart_slot::LastRestartSlot {
+                                    last_restart_slot,
+                                },
+                            );
+                            loaded_count += 1;
+                        }
+                        None => {
+                            let message = format!(
+                                "Skipping LastRestartSlot in snapshot: {} bytes of data, expected 8",
+                                account.data.len()
+                            );
+                            if strict {
+                                errors.push(message.clone());
+                            }
+                            let _ = svm.simnet_events_tx.warn(message);
+                        }
+                    }
+                    continue;
+                }
+                let requested_executable = account.executable;
                 let load_result = if fetched_from_remote {
-                    svm.apply_account_update(
-                        GetAccountResult::FoundAccount(
-                            pubkey,
-                            account.clone(),
-                            AccountSource::Remote,
-                        ),
-                        AccountUpdatePolicy::HydrateIfAbsent,
-                    )
+                    let update = GetAccountResult::FoundAccount(
+                        pubkey,
+                        account.clone(),
+                        AccountSource::Remote,
+                    );
+                    if strict {
+                        svm.hydrate_snapshot_strict(update)
+                    } else {
+                        svm.apply_account_update(update, AccountUpdatePolicy::HydrateIfAbsent)
+                    }
                 } else {
                     svm.set_account(&pubkey, account.clone())
                 };
                 if let Err(e) = load_result {
+                    if strict {
+                        errors.push(format!("account '{}': failed to set account: {}", pubkey, e));
+                    }
                     let _ = svm
                         .simnet_events_tx
                         .warn(format!("Failed to set account '{}': {}", pubkey, e));
@@ -835,12 +893,28 @@ impl SurfnetSvmLocker {
                 // A DB hit alone must not produce a Geyser startup update for an
                 // account that is not actually available in the live SVM.
                 let Some(account) = svm.inner.get_account_no_db(&pubkey) else {
+                    if strict {
+                        errors.push(format!(
+                            "account '{}': absent from live SVM after snapshot load",
+                            pubkey
+                        ));
+                    }
                     let _ = svm.simnet_events_tx.warn(format!(
                         "Account '{}' was not present after snapshot load",
                         pubkey
                     ));
                     continue;
                 };
+
+                // Hydration can retain an existing local account. An executable
+                // requested from upstream still needs a live executable account.
+                // Explicit snapshot entries are checked the same way.
+                if strict && requested_executable && !account.executable {
+                    errors.push(format!(
+                        "account '{}': requested executable is not executable in live SVM",
+                        pubkey
+                    ));
+                }
 
                 // Send startup account update to geyser
                 let write_version = svm.increment_write_version();
@@ -850,8 +924,64 @@ impl SurfnetSvmLocker {
 
                 loaded_count += 1;
             }
+
+            if !strict {
+                return;
+            }
+
+            for (program, requested_account) in accounts_to_validate {
+                // Preserve diagnostics for a program that could not be installed,
+                // while validating the actual account when hydration kept local state.
+                let account = svm.inner.get_account_no_db(&program).unwrap_or(requested_account);
+                if !account.executable
+                    || account.owner != solana_sdk_ids::bpf_loader_upgradeable::id()
+                {
+                    continue;
+                }
+                let data_address =
+                    match bincode::deserialize::<UpgradeableLoaderState>(&account.data) {
+                        Ok(UpgradeableLoaderState::Program { programdata_address }) => {
+                            programdata_address
+                        }
+                        _ => {
+                            errors.push(format!(
+                                "upgradeable program '{}': invalid Program state",
+                                program
+                            ));
+                            continue;
+                        }
+                    };
+                match svm.inner.get_account_no_db(&data_address) {
+                    Some(data)
+                        if data.owner == solana_sdk_ids::bpf_loader_upgradeable::id()
+                            && !data.executable
+                            && data.data.len()
+                                >= UpgradeableLoaderState::size_of_programdata_metadata()
+                            && matches!(
+                                bincode::deserialize::<UpgradeableLoaderState>(
+                                    &data.data
+                                        [..UpgradeableLoaderState::size_of_programdata_metadata()]
+                                ),
+                                Ok(UpgradeableLoaderState::ProgramData { .. })
+                            ) => {}
+                    Some(_) => errors.push(format!(
+                        "upgradeable program '{}': invalid ProgramData account '{}' in live SVM",
+                        program, data_address
+                    )),
+                    None => errors.push(format!(
+                        "upgradeable program '{}': required ProgramData account '{}' absent from live SVM",
+                        program, data_address
+                    )),
+                }
+            }
         });
 
+        if strict && !errors.is_empty() {
+            return Err(SurfpoolError::invalid_params(format!(
+                "strict snapshot load failed: {}",
+                errors.join("; ")
+            )));
+        }
         Ok(loaded_count)
     }
 
@@ -1016,7 +1146,7 @@ fn signatures_for_address_remote_config(
         until: base.until,
         limit: Some(remaining_limit),
         commitment: base.commitment,
-        min_context_slot: base.min_context_slot,
+        min_context_slot: None,
     })
 }
 
@@ -1237,8 +1367,6 @@ impl SurfnetSvmLocker {
         }
 
         let ctx = self.with_contextualized_svm_reader(move |svm_reader| {
-            let current_slot = svm_reader.get_latest_absolute_slot();
-
             let mut records: Vec<Record> = svm_reader
                 .transactions
                 .into_iter()
@@ -1299,13 +1427,7 @@ impl SurfnetSvmLocker {
                             meta: tx_with_meta.meta.clone(),
                         });
 
-                        let confirmation_status = match current_slot {
-                            cs if cs == slot => SolanaTransactionConfirmationStatus::Processed,
-                            cs if cs < slot + FINALIZATION_SLOT_THRESHOLD => {
-                                SolanaTransactionConfirmationStatus::Confirmed
-                            }
-                            _ => SolanaTransactionConfirmationStatus::Finalized,
-                        };
+                        let confirmation_status = svm_reader.confirmation_status(slot);
 
                         Some(Record {
                             signature: sig,
@@ -1373,7 +1495,11 @@ impl SurfnetSvmLocker {
             let mut data = Vec::with_capacity(page.len());
             for record in page {
                 let entry = if full {
-                    let encoded = record.tx.encode(encoding, max_version, true)?;
+                    let encoded = VersionedTransactionWithStatusMeta::from(record.tx).encode(
+                        encoding,
+                        max_version,
+                        true,
+                    )?;
                     RpcTransactionForAddressEntry::Full(Box::new(
                         RpcTransactionForAddressFullInfo {
                             slot: record.slot,
@@ -1436,14 +1562,51 @@ impl SurfnetSvmLocker {
         &self,
         pubkey: &Pubkey,
         config: Option<&RpcSignaturesForAddressConfig>,
-    ) -> SvmAccessContext<Vec<RpcConfirmedTransactionStatusWithSignature>> {
+    ) -> SurfpoolContextualizedResult<Vec<RpcConfirmedTransactionStatusWithSignature>> {
+        self.get_signatures_for_address_local_with_boundaries(pubkey, config)
+            .map(|results| {
+                let (signatures, _, _) = results.inner;
+                SvmAccessContext::new(
+                    results.slot,
+                    results.latest_epoch_info,
+                    results.latest_blockhash,
+                    signatures,
+                )
+            })
+    }
+
+    /// The local signatures, and whether `before` and `until` are local signatures.
+    #[allow(clippy::type_complexity)]
+    fn get_signatures_for_address_local_with_boundaries(
+        &self,
+        pubkey: &Pubkey,
+        config: Option<&RpcSignaturesForAddressConfig>,
+    ) -> SurfpoolContextualizedResult<(Vec<RpcConfirmedTransactionStatusWithSignature>, bool, bool)>
+    {
         let before = config.and_then(|c| c.before.as_ref());
         let until = config.and_then(|c| c.until.as_ref());
         let limit = config.and_then(|c| c.limit).unwrap_or(1000);
-        let min_context_slot = config.and_then(|c| c.min_context_slot).unwrap_or_default();
+        let commitment = config.and_then(|c| c.commitment).unwrap_or_default();
 
-        self.with_contextualized_svm_reader(move |svm_reader| {
-            let current_slot = svm_reader.get_latest_absolute_slot();
+        let results = self.with_contextualized_svm_reader(move |svm_reader| {
+            // As in Agave, only slots visible at the commitment are listed.
+            let highest_slot = svm_reader.slot_for_commitment(&commitment);
+
+            // Agave's blockstore does not find a boundary above that slot, and the datasource
+            // never has a local signature, so Agave rejects it as FilterTransactionNotFound.
+            let is_local = |sig: Option<&String>| -> SurfpoolResult<bool> {
+                let Some(sig) = sig else {
+                    return Ok(false);
+                };
+                match svm_reader.transactions.get(sig)? {
+                    Some(status) if status.expect_processed().0.slot > highest_slot => {
+                        Err(SurfpoolError::filter_transaction_not_found(sig))
+                    }
+                    status => Ok(status.is_some()),
+                }
+            };
+            let before_is_local = is_local(before)?;
+            let until_is_local = is_local(until)?;
 
             let sigs: Vec<_> = svm_reader
                 .transactions
@@ -1462,26 +1625,18 @@ impl SurfnetSvmLocker {
                             return None;
                         };
 
-                        if slot < min_context_slot {
-                            return None;
-                        }
-
-                        if !transaction_involves_address(
-                            &transaction,
-                            &meta.loaded_addresses,
-                            pubkey,
-                        ) {
+                        if slot > highest_slot
+                            || !transaction_involves_address(
+                                &transaction,
+                                &meta.loaded_addresses,
+                                pubkey,
+                            )
+                        {
                             return None;
                         }
 
                         // Determine confirmation status
-                        let confirmation_status = match current_slot {
-                            cs if cs == slot => SolanaTransactionConfirmationStatus::Processed,
-                            cs if cs < slot + FINALIZATION_SLOT_THRESHOLD => {
-                                SolanaTransactionConfirmationStatus::Confirmed
-                            }
-                            _ => SolanaTransactionConfirmationStatus::Finalized,
-                        };
+                        let confirmation_status = svm_reader.confirmation_status(slot);
 
                         // Reconstruct the memo summary the same way a full Agave validator
                         // does, reusing its canonical extractor. `account_keys()` on the
@@ -1563,8 +1718,19 @@ impl SurfnetSvmLocker {
             };
 
             // Apply the pagination window first, then enforce the RPC limit on that slice.
-            sigs[window].iter().take(limit).cloned().collect()
-        })
+            Ok::<_, SurfpoolError>((
+                sigs[window].iter().take(limit).cloned().collect(),
+                before_is_local,
+                until_is_local,
+            ))
+        });
+        let inner = results.inner?;
+        Ok(SvmAccessContext::new(
+            results.slot,
+            results.latest_epoch_info,
+            results.latest_blockhash,
+            inner,
+        ))
     }
 
     pub async fn get_signatures_for_address_local_then_remote(
@@ -1573,7 +1739,7 @@ impl SurfnetSvmLocker {
         pubkey: &Pubkey,
         config: Option<&RpcSignaturesForAddressConfig>,
     ) -> SurfpoolContextualizedResult<Vec<RpcConfirmedTransactionStatusWithSignature>> {
-        let results = self.get_signatures_for_address_local(pubkey, config);
+        let results = self.get_signatures_for_address_local_with_boundaries(pubkey, config)?;
         let limit = config.and_then(|c| c.limit).unwrap_or(1000);
         let first_local_slot = self.with_svm_reader(|svm| svm.genesis_slot);
 
@@ -1581,25 +1747,9 @@ impl SurfnetSvmLocker {
             slot,
             latest_blockhash,
             latest_epoch_info,
-            inner: mut combined_results,
+            inner: (mut combined_results, before_is_local, until_is_local),
         } = results;
         if combined_results.len() < limit {
-            let (before_is_local, until_is_local) =
-                self.with_svm_reader(|svm_reader| -> StorageResult<(bool, bool)> {
-                    let is_local = |sig: &String| -> StorageResult<bool> {
-                        Ok(svm_reader.transactions.get(sig)?.is_some())
-                    };
-                    let before_local = match config.and_then(|c| c.before.as_ref()) {
-                        Some(sig) => is_local(sig)?,
-                        None => false,
-                    };
-                    let until_local = match config.and_then(|c| c.until.as_ref()) {
-                        Some(sig) => is_local(sig)?,
-                        None => false,
-                    };
-                    Ok((before_local, until_local))
-                })?;
-
             let remaining_limit = limit - combined_results.len();
             if let Some(remote_config) = signatures_for_address_remote_config(
                 config,
@@ -1632,20 +1782,11 @@ impl SurfnetSvmLocker {
         pubkey: &Pubkey,
         config: Option<&RpcSignaturesForAddressConfig>,
     ) -> SurfpoolContextualizedResult<Vec<RpcConfirmedTransactionStatusWithSignature>> {
-        let limit = config
-            .and_then(|config| config.limit)
-            .unwrap_or(MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT);
-        if limit == 0 || limit > MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT {
-            return Err(SurfpoolError::invalid_params(format!(
-                "Invalid limit; max {MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT}"
-            )));
-        }
-
         let results = if let Some((remote_client, _)) = remote_ctx {
             self.get_signatures_for_address_local_then_remote(remote_client, pubkey, config)
                 .await?
         } else {
-            self.get_signatures_for_address_local(pubkey, config)
+            self.get_signatures_for_address_local(pubkey, config)?
         };
 
         Ok(results)
@@ -1658,6 +1799,18 @@ impl SurfnetSvmLocker {
         self.with_svm_writer(|svm_writer| svm_writer.mark_transaction_pending(signature));
     }
 
+    /// Marks `signature` pending and returns `true`, unless `max_pending`
+    /// transactions are already queued or executing.
+    pub(crate) fn try_mark_transaction_pending(
+        &self,
+        signature: Signature,
+        max_pending: usize,
+    ) -> bool {
+        self.with_svm_writer(|svm_writer| {
+            svm_writer.try_mark_transaction_pending(signature, max_pending)
+        })
+    }
+
     pub(crate) fn mark_transaction_complete(&self, signature: &Signature) {
         self.with_svm_writer(|svm_writer| svm_writer.mark_transaction_complete(signature));
     }
@@ -1665,6 +1818,12 @@ impl SurfnetSvmLocker {
     #[cfg(test)]
     pub(crate) fn is_transaction_pending(&self, signature: &Signature) -> bool {
         self.with_svm_reader(|svm_reader| svm_reader.is_transaction_pending(signature))
+    }
+
+    /// Returns whether a transaction-mode runloop must keep producing blocks
+    /// for locally queued transactions to reach finalization.
+    pub(crate) fn has_transactions_pending_finalization(&self) -> bool {
+        self.with_svm_reader(|svm_reader| svm_reader.has_transactions_pending_finalization())
     }
 
     /// Retrieves a transaction by signature, using local or remote based on context.
@@ -1720,6 +1879,7 @@ impl SurfnetSvmLocker {
     ) -> SurfpoolResult<LocalTransactionLookup> {
         self.with_svm_reader(|svm_reader| {
             let latest_absolute_slot = svm_reader.get_latest_absolute_slot();
+            let finalized_slot = svm_reader.slot_for_commitment(&CommitmentConfig::finalized());
             let is_pending = svm_reader.is_transaction_pending(signature);
 
             let Some(entry) = svm_reader.transactions.get(&signature.to_string())? else {
@@ -1727,21 +1887,25 @@ impl SurfnetSvmLocker {
                     result: GetTransactionResult::None(*signature),
                     is_pending,
                     latest_absolute_slot,
+                    finalized_slot,
                 });
             };
 
-            let (transaction_with_status_meta, _) = entry.expect_processed();
+            let (transaction_with_status_meta, _) = entry
+                .as_processed()
+                .expect("only processed transactions are stored");
             let slot = transaction_with_status_meta.slot;
             // `None` (spec: null) when the block isn't stored — never a fake 0.
             let block_time = svm_reader
                 .blocks
                 .get(&slot)?
                 .map(|b| b.block_time as UnixTimestamp);
-            let encoded = transaction_with_status_meta.encode(
-                config.encoding.unwrap_or(UiTransactionEncoding::JsonParsed),
-                config.max_supported_transaction_version,
-                true,
-            )?;
+            let encoded = VersionedTransactionWithStatusMeta::from(transaction_with_status_meta)
+                .encode(
+                    config.encoding.unwrap_or(UiTransactionEncoding::Json),
+                    config.max_supported_transaction_version,
+                    true,
+                )?;
             Ok(LocalTransactionLookup {
                 result: GetTransactionResult::found_transaction(
                     *signature,
@@ -1751,10 +1915,13 @@ impl SurfnetSvmLocker {
                         block_time,
                         transaction_index: None,
                     },
-                    latest_absolute_slot,
+                    // Skipped slots are no confirmations: count the blocks, as finalization does.
+                    svm_reader.blocks_after(slot),
+                    finalized_slot,
                 ),
                 is_pending,
                 latest_absolute_slot,
+                finalized_slot,
             })
         })
     }
@@ -1770,7 +1937,12 @@ impl SurfnetSvmLocker {
 
         if local_lookup.result.is_none() && !local_lookup.is_pending {
             client
-                .try_get_transaction(*signature, config, local_lookup.latest_absolute_slot)
+                .try_get_transaction(
+                    *signature,
+                    config,
+                    local_lookup.latest_absolute_slot,
+                    local_lookup.finalized_slot,
+                )
                 .await
         } else {
             Ok(local_lookup.result)
@@ -2040,26 +2212,12 @@ impl SurfnetSvmLocker {
         let loaded_addresses = tx_loaded_addresses.as_ref().map(|l| l.loaded_addresses());
 
         let ix_profiles = if self.is_instruction_profiling_enabled() {
-            match self
-                .generate_instruction_profiles(
-                    &transaction,
-                    &transaction_accounts,
-                    &tx_loaded_addresses,
-                    &accounts_before,
-                    &token_accounts_before,
-                    &token_programs,
-                    pre_execution_capture.clone(),
-                    &status_tx,
-                )
-                .await
-            {
-                Ok(profiles) => profiles,
-                Err(e) => {
-                    self.simnet_events_tx()
-                        .error(format!("Failed to generate instruction profiles: {}", e));
-                    None
-                }
-            }
+            self.generate_instruction_profiles(
+                &transaction,
+                &transaction_accounts,
+                &tx_loaded_addresses,
+                pre_execution_capture.clone(),
+            )
         } else {
             None
         };
@@ -2089,22 +2247,17 @@ impl SurfnetSvmLocker {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn generate_instruction_profiles(
+    fn generate_instruction_profiles(
         &self,
         transaction: &VersionedTransaction,
         transaction_accounts: &[Pubkey],
         loaded_addresses: &Option<TransactionLoadedAddresses>,
-        accounts_before: &[Option<Account>],
-        token_accounts_before: &[(usize, TokenAccount)],
-        token_programs: &[Pubkey],
         pre_execution_capture: ExecutionCapture,
-        status_tx: &Sender<TransactionStatusEvent>,
-    ) -> SurfpoolResult<Option<Vec<ProfileResult>>> {
+    ) -> Option<Vec<ProfileResult>> {
         let instructions = transaction.message.instructions();
         let ix_count = instructions.len();
         if ix_count == 0 {
-            return Ok(None);
+            return None;
         }
         // Extract account categories from original transaction
 
@@ -2128,7 +2281,7 @@ impl SurfnetSvmLocker {
 
             let Some(partial_tx) = partial_transaction_res else {
                 debug!("Unable to create partial transaction");
-                return Ok(None);
+                return None;
             };
 
             let mut previous_execution_captures = ExecutionCapture::new();
@@ -2140,10 +2293,6 @@ impl SurfnetSvmLocker {
                 previous_log_count += result.log_messages.as_ref().map(|m| m.len()).unwrap_or(0);
             }
 
-            let skip_preflight = true;
-            let sigverify = false;
-            let do_propagate = false;
-
             let mut pre_execution_capture_cursor = pre_execution_capture.clone();
             // If a pre-execution capture was provided, any pubkeys that are in the capture
             // that we just took should be replaced with those from the pre-execution capture.
@@ -2154,35 +2303,50 @@ impl SurfnetSvmLocker {
                     pre_execution_capture_cursor.insert(pubkey, pre_account);
                 }
             }
-            let mut svm_clone = self.with_svm_reader(|svm_reader| svm_reader.clone_for_profiling());
-
-            let (dummy_simnet_tx, _) = SimnetEventsTx::channel(1);
-            let (dummy_geyser_tx, _) = crossbeam_channel::bounded(1);
-            svm_clone.simnet_events_tx = dummy_simnet_tx;
-            svm_clone.geyser_events_tx = dummy_geyser_tx;
-
-            let svm_locker = SurfnetSvmLocker::new(svm_clone);
-            let mut profile_result = svm_locker
-                .process_transaction_internal(
-                    partial_tx,
-                    skip_preflight,
-                    sigverify,
-                    transaction_accounts,
-                    &loaded_addresses.as_ref().map(|l| l.loaded_addresses()),
-                    accounts_before,
-                    token_accounts_before,
-                    token_programs,
-                    pre_execution_capture_cursor,
-                    status_tx,
-                    do_propagate,
-                )
-                .await?;
+            // Simulating runs the prefix against the live state without committing it, so no
+            // sandbox copy of the SVM is needed.
+            let mut profile_result = self.with_svm_reader(|svm_reader| {
+                match svm_reader.simulate_transaction(partial_tx, false) {
+                    Ok(SimulatedTransactionInfo {
+                        meta,
+                        post_accounts,
+                    }) => {
+                        // A committed run would store the writable accounts (dropping those left
+                        // with no lamports) and leave the others unchanged.
+                        let mut post_accounts =
+                            post_accounts.into_iter().collect::<HashMap<_, _>>();
+                        let post_execution_capture = ix_required_accounts
+                            .iter()
+                            .map(|pubkey| {
+                                let account = match post_accounts.remove(pubkey) {
+                                    Some(account) => {
+                                        (account.lamports() > 0).then(|| account.into())
+                                    }
+                                    None => svm_reader.inner.get_account_no_db(pubkey),
+                                };
+                                (*pubkey, account)
+                            })
+                            .collect();
+                        ProfileResult::new(
+                            pre_execution_capture_cursor,
+                            post_execution_capture,
+                            meta.compute_units_consumed,
+                            Some(meta.logs),
+                            None,
+                        )
+                    }
+                    Err(FailedTransactionMetadata { err, meta }) => ProfileResult::new(
+                        pre_execution_capture_cursor,
+                        BTreeMap::new(),
+                        meta.compute_units_consumed,
+                        Some(meta.logs),
+                        Some(err.to_string()),
+                    ),
+                }
+            });
 
             profile_result
                 .pre_execution_capture
-                .retain(|pubkey, _| ix_required_accounts.contains(pubkey));
-            profile_result
-                .post_execution_capture
                 .retain(|pubkey, _| ix_required_accounts.contains(pubkey));
 
             profile_result.compute_units_consumed = profile_result
@@ -2197,7 +2361,7 @@ impl SurfnetSvmLocker {
             ix_profile_results.push(profile_result);
         }
 
-        Ok(Some(ix_profile_results))
+        Some(ix_profile_results)
     }
 
     fn handle_simulation_failure(
@@ -2247,10 +2411,9 @@ impl SurfnetSvmLocker {
 
     #[allow(clippy::too_many_arguments)]
     fn handle_execution_failure(
-        &self,
+        svm_writer: &mut SurfnetSvm,
         failed_transaction_metadata: FailedTransactionMetadata,
         transaction: VersionedTransaction,
-        simulated_slot: Slot,
         pubkeys_from_message: &[Pubkey],
         accounts_before: &[Option<Account>],
         token_accounts_before: &[(usize, TokenAccount)],
@@ -2269,7 +2432,7 @@ impl SurfnetSvmLocker {
 
         let accounts_after = pubkeys_from_message
             .iter()
-            .map(|p| self.with_svm_reader(|svm_reader| svm_reader.inner.get_account(p)))
+            .map(|p| svm_writer.inner.get_account(p))
             .collect::<SurfpoolResult<Vec<Option<Account>>>>()?;
 
         for (pubkey, (before, after)) in pubkeys_from_message
@@ -2277,97 +2440,91 @@ impl SurfnetSvmLocker {
             .zip(accounts_before.iter().zip(accounts_after.iter()))
         {
             if before.ne(&after) {
-                self.with_svm_writer(|svm_writer| {
-                    if let Some(after) = &after {
-                        let _ = svm_writer.update_account_registries(pubkey, after);
-                        svm_writer.notify_account_subscribers(pubkey, &after);
-                        svm_writer.notify_program_subscribers(pubkey, &after);
-                    } else {
-                        svm_writer.notify_account_subscribers(pubkey, &Account::default());
-                        svm_writer.notify_program_subscribers(pubkey, &Account::default());
-                    }
-                });
+                if let Some(after) = &after {
+                    let _ = svm_writer.update_account_registries(pubkey, before.as_ref(), after);
+                    svm_writer.notify_account_subscribers(pubkey, after);
+                    svm_writer.notify_program_subscribers(pubkey, after);
+                } else {
+                    svm_writer.notify_account_subscribers(pubkey, &Account::default());
+                    svm_writer.notify_program_subscribers(pubkey, &Account::default());
+                }
             }
         }
 
-        let token_mints = self
-            .with_svm_reader(|svm_reader| {
-                token_accounts_before
-                    .iter()
-                    .map(|(_, a)| {
-                        svm_reader
-                            .token_mints
-                            .get(&a.mint().to_string())
-                            .ok()
-                            .flatten()
-                            .ok_or(SurfpoolError::token_mint_not_found(a.mint()))
-                    })
-                    .collect::<Result<Vec<_>, SurfpoolError>>()
+        let token_mints = token_accounts_before
+            .iter()
+            .map(|(_, a)| {
+                svm_writer
+                    .token_mints
+                    .get(&a.mint().to_string())
+                    .ok()
+                    .flatten()
             })
-            .unwrap_or_default();
+            .collect();
 
         if do_propagate {
             let meta_canonical = convert_transaction_metadata_from_canonical(&meta);
-            let simnet_events_tx = self.simnet_events_tx();
-            simnet_events_tx.error(format!("Transaction execution failed: {}", err));
+            svm_writer
+                .simnet_events_tx
+                .error(format!("Transaction execution failed: {}", err));
             let _ = status_tx.try_send(TransactionStatusEvent::ExecutionFailure((
                 err.clone(),
                 meta_canonical.clone(),
             )));
 
-            self.with_svm_writer(|svm_writer| {
-                let transaction_with_status_meta = TransactionWithStatusMeta::from_failure(
-                    simulated_slot,
-                    transaction.clone(),
-                    &FailedTransactionMetadata {
-                        err: err.clone(),
-                        meta: meta.clone(),
-                    },
-                    accounts_before,
-                    &accounts_after,
-                    token_accounts_before,
-                    token_mints,
-                    token_programs,
-                    loaded_addresses.clone().unwrap_or_default(),
-                );
-                svm_writer.transactions.store(
-                    signature.to_string(),
-                    SurfnetTransactionStatus::processed(
-                        transaction_with_status_meta.clone(),
-                        HashSet::new(),
-                    ),
-                )?;
+            let slot = svm_writer.get_latest_absolute_slot();
+            let transaction_index = svm_writer.transactions_queued_for_confirmation.len();
+            let transaction_with_status_meta = TransactionWithStatusMeta::from_failure(
+                slot,
+                transaction.clone(),
+                &FailedTransactionMetadata {
+                    err: err.clone(),
+                    meta: meta.clone(),
+                },
+                accounts_before,
+                &accounts_after,
+                token_accounts_before,
+                token_mints,
+                token_programs,
+                loaded_addresses.clone().unwrap_or_default(),
+            );
+            svm_writer.transactions.store(
+                signature.to_string(),
+                SurfnetTransactionStatus::processed(
+                    transaction_with_status_meta.clone(),
+                    HashSet::new(),
+                ),
+            )?;
 
-                let _ = svm_writer
-                    .geyser_events_tx
-                    .send(GeyserEvent::NotifyTransaction(
-                        transaction_with_status_meta,
-                        Some(transaction.clone()),
-                    ));
+            let _ = svm_writer
+                .geyser_events_tx
+                .send(GeyserEvent::NotifyTransaction(GeyserTransactionEvent {
+                    transaction_with_status_meta,
+                    versioned_transaction: Some(transaction.clone()),
+                    index: transaction_index,
+                }));
 
-                svm_writer.transactions_queued_for_confirmation.push_back((
-                    transaction.clone(),
-                    status_tx.clone(),
-                    Some(err.clone()),
-                ));
+            svm_writer.transactions_queued_for_confirmation.push_back((
+                transaction.clone(),
+                status_tx.clone(),
+                Some(err.clone()),
+            ));
 
-                svm_writer.notify_signature_subscribers(
-                    SignatureSubscriptionType::processed(),
-                    &signature,
-                    simulated_slot,
-                    Some(err.clone()),
-                );
-                svm_writer.notify_logs_subscribers(
-                    &signature,
-                    Some(err.clone()),
-                    log_messages.clone(),
-                    CommitmentLevel::Processed,
-                );
-                svm_writer
-                    .simnet_events_tx
-                    .transaction_processed(meta_canonical, Some(err));
-                Ok::<(), SurfpoolError>(())
-            })?;
+            svm_writer.notify_signature_subscribers(
+                SignatureSubscriptionType::processed(),
+                &signature,
+                slot,
+                Some(err.clone()),
+            );
+            svm_writer.notify_logs_subscribers(
+                &signature,
+                Some(err.clone()),
+                log_messages.clone(),
+                CommitmentLevel::Processed,
+            );
+            svm_writer
+                .simnet_events_tx
+                .transaction_processed(meta_canonical, Some(err));
         }
         Ok(ProfileResult::new(
             pre_execution_capture,
@@ -2380,10 +2537,9 @@ impl SurfnetSvmLocker {
 
     #[allow(clippy::too_many_arguments)]
     fn handle_execution_success(
-        &self,
+        svm_writer: &mut SurfnetSvm,
         transaction_metadata: TransactionMetadata,
         transaction: VersionedTransaction,
-        simulated_slot: Slot,
         pubkeys_from_message: &[Pubkey],
         loaded_addresses: &Option<LoadedAddresses>,
         accounts_before: &[Option<Account>],
@@ -2396,8 +2552,20 @@ impl SurfnetSvmLocker {
         let cus = transaction_metadata.compute_units_consumed;
         let logs = transaction_metadata.logs.clone();
         let signature = transaction.signatures[0];
+        // Read before the registries take the transaction's writes, as Agave reads each pre token
+        // balance's mint from the state before execution.
+        let pre_token_mints = token_accounts_before
+            .iter()
+            .map(|(_, a)| {
+                svm_writer
+                    .token_mints
+                    .get(&a.mint().to_string())
+                    .ok()
+                    .flatten()
+            })
+            .collect();
 
-        let post_execution_capture = self.with_svm_writer(|svm_writer| {
+        let post_execution_capture = {
             let accounts_after = pubkeys_from_message
                 .iter()
                 .map(|p| svm_writer.inner.get_account_no_db(p))
@@ -2446,7 +2614,7 @@ impl SurfnetSvmLocker {
                 if before.ne(&after) {
                     mutated_account_pubkeys.insert(*pubkey);
                     let after = after.unwrap_or_default();
-                    svm_writer.update_account_registries(pubkey, &after)?;
+                    svm_writer.update_account_registries(pubkey, before.as_ref(), &after)?;
                     let write_version = svm_writer.increment_write_version();
 
                     if let Some(sanitized_transaction) = sanitized_transaction.clone() {
@@ -2492,7 +2660,7 @@ impl SurfnetSvmLocker {
                 }
             }
 
-            let token_mints = token_accounts_after
+            let post_token_mints = token_accounts_after
                 .iter()
                 .map(|(_, a)| {
                     svm_writer
@@ -2505,17 +2673,20 @@ impl SurfnetSvmLocker {
                 .collect::<Result<Vec<_>, SurfpoolError>>()?;
 
             if do_propagate {
+                let slot = svm_writer.get_latest_absolute_slot();
+                let transaction_index = svm_writer.transactions_queued_for_confirmation.len();
                 let transaction_meta =
                     convert_transaction_metadata_from_canonical(&transaction_metadata);
                 let transaction_with_status_meta = TransactionWithStatusMeta::new(
-                    svm_writer.get_latest_absolute_slot(),
+                    slot,
                     transaction.clone(),
                     transaction_metadata,
                     accounts_before,
                     &accounts_after,
                     token_accounts_before,
                     &token_accounts_after,
-                    token_mints,
+                    pre_token_mints,
+                    post_token_mints,
                     token_programs,
                     &post_token_program_ids,
                     loaded_addresses.clone().unwrap_or_default(),
@@ -2534,10 +2705,11 @@ impl SurfnetSvmLocker {
 
                 let _ = svm_writer
                     .geyser_events_tx
-                    .send(GeyserEvent::NotifyTransaction(
+                    .send(GeyserEvent::NotifyTransaction(GeyserTransactionEvent {
                         transaction_with_status_meta,
                         versioned_transaction,
-                    ));
+                        index: transaction_index,
+                    }));
 
                 svm_writer.transactions_queued_for_confirmation.push_back((
                     transaction.clone(),
@@ -2548,7 +2720,7 @@ impl SurfnetSvmLocker {
                 svm_writer.notify_signature_subscribers(
                     SignatureSubscriptionType::processed(),
                     &signature,
-                    simulated_slot,
+                    slot,
                     None,
                 );
                 svm_writer.notify_logs_subscribers(
@@ -2563,7 +2735,7 @@ impl SurfnetSvmLocker {
             }
 
             Ok::<ExecutionCapture, SurfpoolError>(post_execution_capture)
-        })?;
+        }?;
 
         Ok(ProfileResult::new(
             pre_execution_capture,
@@ -2589,78 +2761,53 @@ impl SurfnetSvmLocker {
         status_tx: &Sender<TransactionStatusEvent>,
         do_propagate: bool,
     ) -> SurfpoolResult<ProfileResult> {
-        let res = match self
-            .do_process_transaction_internal(transaction.clone(), skip_preflight, sigverify)
-            .await
-        {
-            ProcessTransactionResult::Success(transaction_metadata) => self
-                .handle_execution_success(
-                    transaction_metadata,
-                    transaction,
-                    self.get_latest_absolute_slot(),
-                    transaction_accounts,
-                    loaded_addresses,
-                    accounts_before,
-                    token_accounts_before,
-                    token_programs,
-                    pre_execution_capture,
-                    status_tx,
-                    do_propagate,
-                )?,
-            ProcessTransactionResult::SimulationFailure(failed_transaction_metadata) => self
-                .handle_simulation_failure(
+        if !skip_preflight {
+            if let Err(failed) = self.with_svm_reader(|svm_reader| {
+                svm_reader.simulate_transaction(transaction.clone(), sigverify)
+            }) {
+                return Ok(self.handle_simulation_failure(
                     transaction.signatures[0],
-                    failed_transaction_metadata,
+                    failed,
                     pre_execution_capture,
                     self.get_latest_absolute_slot(),
                     status_tx.clone(),
                     do_propagate,
-                ),
-            ProcessTransactionResult::ExecutionFailure(failed) => self.handle_execution_failure(
-                failed,
-                transaction,
-                self.get_latest_absolute_slot(),
-                transaction_accounts,
-                accounts_before,
-                token_accounts_before,
-                token_programs,
-                loaded_addresses,
-                pre_execution_capture,
-                status_tx.clone(),
-                do_propagate,
-            )?,
-        };
-        Ok(res)
-    }
-
-    async fn do_process_transaction_internal(
-        &self,
-        transaction: VersionedTransaction,
-        skip_preflight: bool,
-        sigverify: bool,
-    ) -> ProcessTransactionResult {
-        // if not skipping preflight, simulate the transaction
-        if !skip_preflight {
-            if let Err(e) = self.with_svm_reader(|svm_reader| {
-                svm_reader
-                    .simulate_transaction(transaction.clone(), sigverify)
-                    .map_err(ProcessTransactionResult::SimulationFailure)
-            }) {
-                return e;
+                ));
             }
         }
 
-        match self.with_svm_writer(|svm_writer| {
-            svm_writer
-                .send_transaction(transaction, false /* cu_analysis_enabled */, sigverify)
-                .map_err(|e| {
-                    debug!("Transaction execution failure: {:?}", e.meta);
-                    ProcessTransactionResult::ExecutionFailure(e)
-                })
-                .map(ProcessTransactionResult::Success)
-        }) {
-            Ok(res) => res,
-            Err(res) => res,
+        let mut svm_writer = self.0.write().await;
+        svm_writer.bump_state_revision();
+        match svm_writer.send_transaction(transaction.clone(), false, sigverify) {
+            Ok(transaction_metadata) => Self::handle_execution_success(
+                &mut svm_writer,
+                transaction_metadata,
+                transaction,
+                transaction_accounts,
+                loaded_addresses,
+                accounts_before,
+                token_accounts_before,
+                token_programs,
+                pre_execution_capture,
+                status_tx,
+                do_propagate,
+            ),
+            Err(failed) => {
+                debug!("Transaction execution failure: {:?}", failed.meta);
+                Self::handle_execution_failure(
+                    &mut svm_writer,
+                    failed,
+                    transaction,
+                    transaction_accounts,
+                    accounts_before,
+                    token_accounts_before,
+                    token_programs,
+                    loaded_addresses,
+                    pre_execution_capture,
+                    status_tx.clone(),
+                    do_propagate,
+                )
+            }
         }
     }
 }
@@ -2718,7 +2865,9 @@ impl SurfnetSvmLocker {
             )
         } else {
             let epoch_schedule = SurfnetSvm::default_epoch_schedule();
-            let epoch_info = SurfnetSvm::default_epoch_info(&epoch_schedule);
+            let mut epoch_info = SurfnetSvm::default_epoch_info(&epoch_schedule);
+            // The chain opens the slot after this one: offline, `INITIAL_SLOT`, as at startup.
+            epoch_info.absolute_slot -= 1;
             (epoch_info, epoch_schedule)
         };
         epoch_info.transaction_count = None;
@@ -2834,16 +2983,29 @@ impl SurfnetSvmLocker {
 
     /// Gets all owners whose accounts are marked offline.
     pub fn get_offline_account_owners(&self) -> Vec<Pubkey> {
-        self.with_svm_reader(Self::offline_account_owners)
+        self.with_svm_reader(SurfnetSvm::offline_account_owners)
     }
 
-    /// Registers a scenario for execution
+    /// Schedules a scenario's overrides from `slot`, or from the next slot when omitted.
+    /// A base slot that is already produced is rejected: nothing would ever apply it.
     pub fn register_scenario(
         &self,
         scenario: surfpool_types::Scenario,
         slot: Option<Slot>,
     ) -> SurfpoolResult<()> {
-        self.with_svm_writer(move |svm_writer| svm_writer.register_scenario(scenario, slot))
+        self.with_svm_writer(move |svm_writer| {
+            let current_slot = svm_writer.get_latest_absolute_slot();
+            let next_slot = current_slot
+                .checked_add(1)
+                .ok_or_else(|| SurfpoolError::internal("the slot counter overflowed"))?;
+            let base_slot = slot.unwrap_or(next_slot);
+            if base_slot <= current_slot {
+                return Err(SurfpoolError::invalid_params(format!(
+                    "base slot {base_slot} is already produced; the next slot is {next_slot}"
+                )));
+            }
+            svm_writer.register_scenario(scenario, Some(base_slot))
+        })
     }
 
     /// Materializes overrides for a specific slot (not necessarily the current slot)
@@ -2853,6 +3015,7 @@ impl SurfnetSvmLocker {
         slot: Slot,
     ) -> SurfpoolResult<()> {
         let mut svm_writer = self.0.write().await;
+        svm_writer.bump_state_revision();
         svm_writer
             .materialize_overrides_for_slot(remote_ctx, slot)
             .await
@@ -3102,29 +3265,14 @@ impl SurfnetSvmLocker {
         self.with_contextualized_svm_reader(|svm_reader| {
             let token_accounts = svm_reader.get_token_accounts_by_mint(mint);
 
-            // get mint information to determine decimals
-            let mint_decimals = if let Some(mint_account) =
-                svm_reader.token_mints.get(&mint.to_string()).ok().flatten()
-            {
-                mint_account.decimals()
-            } else {
-                0
-            };
+            let mint_data = svm_reader.mint_additional_data(mint).unwrap_or_default();
 
             // convert to RpcTokenAccountBalance and sort by balance
             let mut balances: Vec<RpcTokenAccountBalance> = token_accounts
                 .into_iter()
                 .map(|(pubkey, token_account)| RpcTokenAccountBalance {
                     address: pubkey.to_string(),
-                    amount: UiTokenAmount {
-                        amount: token_account.amount().to_string(),
-                        decimals: mint_decimals,
-                        ui_amount: format_ui_amount(token_account.amount(), mint_decimals),
-                        ui_amount_string: real_number_string_trimmed(
-                            token_account.amount(),
-                            mint_decimals,
-                        ),
-                    },
+                    amount: token_amount_to_ui_amount_v3(token_account.amount(), &mint_data),
                 })
                 .collect();
 
@@ -3464,13 +3612,13 @@ impl SurfnetSvmLocker {
         match tag_map {
             None => Ok(None),
             Some(uuids_or_sigs) => {
+                // Profiles are kept up to `max_profiles`, oldest dropped
+                // first: a tag lists the ones still kept.
                 let mut profiles = Vec::new();
                 for id in uuids_or_sigs {
-                    let profile = self.get_profile_result(id, config)?;
-                    if profile.is_none() {
-                        return Err(SurfpoolError::tag_not_found(&tag));
+                    if let Some(profile) = self.get_profile_result(id, config)? {
+                        profiles.push(profile);
                     }
-                    profiles.push(profile.unwrap());
                 }
                 Ok(Some(profiles))
             }
@@ -3752,12 +3900,10 @@ impl SurfnetSvmLocker {
 
             let mut filtered = vec![];
             for (pubkey, account) in &res {
-                if let Some(ref active_filters) = filters {
-                    match apply_rpc_filters(&account.data, active_filters) {
-                        Ok(true) => {}           // Account matches all filters
-                        Ok(false) => continue,   // Filtered out
-                        Err(e) => return Err(e), // Error applying filter, already JsonRpcError
-                    }
+                if let Some(ref active_filters) = filters
+                    && !apply_rpc_filters(&account.data, active_filters)
+                {
+                    continue;
                 }
 
                 filtered.push(svm_reader.account_to_rpc_keyed_account(
@@ -3767,10 +3913,10 @@ impl SurfnetSvmLocker {
                     None,
                 ));
             }
-            Ok(filtered)
+            Ok::<_, SurfpoolError>(filtered)
         })?;
 
-        Ok(self.with_contextualized_svm_reader(|_| res.clone()))
+        Ok(self.with_contextualized_svm_reader(move |_| res))
     }
 
     pub fn encode_ui_account(
@@ -3944,17 +4090,23 @@ impl SurfnetSvmLocker {
         simnet_command_tx: Sender<SimnetCommand>,
         config: TimeTravelConfig,
     ) -> SurfpoolResult<EpochInfo> {
-        let (epoch_info, slot_time, updated_at) = self.with_svm_reader(|svm_reader| {
-            (
-                svm_reader.latest_epoch_info.clone(),
-                svm_reader.slot_time,
-                svm_reader.updated_at,
-            )
-        });
+        let (epoch_info, epoch_schedule, slot_time, updated_at) =
+            self.with_svm_reader(|svm_reader| {
+                (
+                    svm_reader.latest_epoch_info.clone(),
+                    svm_reader.inner.get_sysvar::<EpochSchedule>(),
+                    svm_reader.slot_time,
+                    svm_reader.updated_at,
+                )
+            });
 
-        let clock_update: Clock =
-            calculate_time_travel_clock(&config, updated_at, slot_time, &epoch_info)
-                .map_err(|e| SurfpoolError::internal(e.to_string()))?;
+        let clock_update: Clock = calculate_time_travel_clock(
+            &config,
+            updated_at,
+            slot_time,
+            &epoch_info,
+            &epoch_schedule,
+        )?;
 
         let formated_time = chrono::DateTime::from_timestamp(clock_update.unix_timestamp, 0)
             .unwrap_or_else(|| chrono::DateTime::from_timestamp(0, 0).unwrap())
@@ -3974,9 +4126,8 @@ impl SurfnetSvmLocker {
         // Wait for confirmation with timeout
         let updated_epoch_info = response_rx
             .recv_timeout(std::time::Duration::from_secs(2))
-            .map_err(|e| {
-                SurfpoolError::internal(format!("Failed to confirm clock update: {}", e))
-            })?;
+            .map_err(|e| SurfpoolError::internal(format!("Failed to confirm clock update: {}", e)))?
+            .map_err(SurfpoolError::internal)?;
 
         self.simnet_events_tx().info(format!(
             "Time travel to {} successful (epoch {} / slot {})",
@@ -4004,6 +4155,17 @@ impl SurfnetSvmLocker {
         self.with_svm_reader(|svm_reader| svm_reader.slot_for_commitment(commitment))
     }
 
+    /// Resolves `commitment` to a slot and refuses a `min_context_slot` above it.
+    /// Internally, this function calls [`SurfnetSvm::read_slot`] under a read guard. This
+    /// should be called before subsequent locker reads, so the context slot is valid for those reads.
+    pub fn read_slot(
+        &self,
+        commitment: Option<CommitmentConfig>,
+        min_context_slot: Option<Slot>,
+    ) -> jsonrpc_core::Result<ReadSlot> {
+        self.with_svm_reader(|svm| svm.read_slot(commitment, min_context_slot))
+    }
+
     /// Executes an airdrop via the underlying SVM.
     pub fn airdrop(
         &self,
@@ -4026,8 +4188,25 @@ impl SurfnetSvmLocker {
         // Acquire write lock once and do both operations atomically
         // This prevents lock contention and potential deadlocks from mixing blocking and async locks
         let mut svm_writer = self.0.write().await;
+        svm_writer.bump_state_revision();
         svm_writer.confirm_current_block()?;
         svm_writer.materialize_overrides(remote_ctx).await
+    }
+
+    /// Applies a time travel's `clock`, then keep-alive at the slot and time it lands on, so the
+    /// accounts keep-alive rewrites match the new Clock before anything reads them.
+    pub async fn apply_time_travel(
+        &self,
+        clock: Clock,
+        remote_ctx: &Option<(SurfnetRemoteClient, CommitmentConfig)>,
+    ) -> SurfpoolResult<EpochInfo> {
+        let mut svm_writer = self.0.write().await;
+        svm_writer.bump_state_revision();
+        let epoch_info = svm_writer.apply_time_travel(clock)?;
+        svm_writer
+            .apply_keep_alive(remote_ctx, epoch_info.absolute_slot)
+            .await;
+        Ok(epoch_info)
     }
 
     /// Subscribes for signature updates (confirmed/finalized) and returns a receiver of events.
@@ -4058,7 +4237,7 @@ impl SurfnetSvmLocker {
         &self,
         account_pubkey: &Pubkey,
         encoding: Option<UiAccountEncoding>,
-    ) -> Receiver<UiAccount> {
+    ) -> Receiver<(Slot, UiAccount)> {
         // Handles the locking/unlocking safely
         self.with_svm_writer(|svm_writer| {
             svm_writer.subscribe_for_account_updates(account_pubkey, encoding)
@@ -4071,7 +4250,7 @@ impl SurfnetSvmLocker {
         program_id: &Pubkey,
         encoding: Option<UiAccountEncoding>,
         filters: Option<Vec<RpcFilterType>>,
-    ) -> Receiver<RpcKeyedAccount> {
+    ) -> Receiver<(Slot, RpcKeyedAccount)> {
         self.with_svm_writer(|svm_writer| {
             svm_writer.subscribe_for_program_updates(program_id, encoding, filters)
         })
@@ -4099,6 +4278,23 @@ impl SurfnetSvmLocker {
         })
     }
 
+    /// Subscribes for `blockSubscribe` notifications and returns a receiver of block updates.
+    pub fn subscribe_for_block_updates(
+        &self,
+        commitment_level: CommitmentLevel,
+        mentions: Option<Pubkey>,
+        config: RpcBlockConfig,
+    ) -> Arc<Receiver<RpcBlockUpdate>> {
+        self.with_svm_writer(|svm_writer| {
+            svm_writer.subscribe_for_block_updates(commitment_level, mentions, config)
+        })
+    }
+
+    /// The notifier signalled after subscription notifications are sent.
+    pub(crate) fn subscription_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.with_svm_reader(|svm_reader| svm_reader.subscription_wake.clone())
+    }
+
     /// Subscribes for snapshot import updates and returns a receiver of snapshot import notifications.
     /// This method spawns a background task that fetches the snapshot and loads it via `load_snapshot`.
     pub fn subscribe_for_snapshot_import_updates(
@@ -4115,9 +4311,14 @@ impl SurfnetSvmLocker {
         let snapshot_url = snapshot_url.to_string();
         let snapshot_id = snapshot_id.to_string();
 
+        let wake = self.subscription_wake();
+        let send = move |notification| {
+            let _ = tx.send(notification);
+            wake.notify_waiters();
+        };
         tokio::spawn(async move {
             // Send initial notification
-            let _ = tx.send(super::SnapshotImportNotification {
+            send(super::SnapshotImportNotification {
                 snapshot_id: snapshot_id.clone(),
                 status: super::SnapshotImportStatus::Started,
                 accounts_loaded: 0,
@@ -4129,7 +4330,7 @@ impl SurfnetSvmLocker {
             let snapshot_data = match SurfnetSvm::fetch_snapshot_from_url(&snapshot_url).await {
                 Ok(data) => data,
                 Err(e) => {
-                    let _ = tx.send(super::SnapshotImportNotification {
+                    send(super::SnapshotImportNotification {
                         snapshot_id,
                         status: super::SnapshotImportStatus::Failed,
                         accounts_loaded: 0,
@@ -4143,7 +4344,7 @@ impl SurfnetSvmLocker {
             let total_accounts = snapshot_data.len() as u64;
 
             // Send progress notification with total count
-            let _ = tx.send(super::SnapshotImportNotification {
+            send(super::SnapshotImportNotification {
                 snapshot_id: snapshot_id.clone(),
                 status: super::SnapshotImportStatus::InProgress,
                 accounts_loaded: 0,
@@ -4157,7 +4358,7 @@ impl SurfnetSvmLocker {
                 .await
             {
                 Ok(loaded_count) => {
-                    let _ = tx.send(super::SnapshotImportNotification {
+                    send(super::SnapshotImportNotification {
                         snapshot_id,
                         status: super::SnapshotImportStatus::Completed,
                         accounts_loaded: loaded_count as u64,
@@ -4166,7 +4367,7 @@ impl SurfnetSvmLocker {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(super::SnapshotImportNotification {
+                    send(super::SnapshotImportNotification {
                         snapshot_id,
                         status: super::SnapshotImportStatus::Failed,
                         accounts_loaded: 0,
@@ -4494,10 +4695,6 @@ impl SurfnetSvmLocker {
             }
         };
 
-        let metadata_bytes = bincode::serialize(&new_metadata).map_err(|e| {
-            SurfpoolError::internal(format!("Failed to serialize program data metadata: {}", e))
-        })?;
-
         // Strip the minimum_program.so placeholder if it was pre-filled by
         // init_programdata_account during program account creation. This prevents
         // leftover placeholder bytes when the actual program is smaller than 3312 bytes.
@@ -4532,7 +4729,9 @@ impl SurfnetSvmLocker {
         }
 
         // Write the metadata
-        program_data_account.data[..metadata_size].copy_from_slice(&metadata_bytes);
+        program_data_account.set_state(&new_metadata).map_err(|e| {
+            SurfpoolError::internal(format!("Failed to serialize program data metadata: {}", e))
+        })?;
         // Write data at the specified offset
         program_data_account.data[absolute_offset..end_offset].copy_from_slice(&data);
 
@@ -4554,31 +4753,15 @@ impl SurfnetSvmLocker {
 }
 
 // Helper function to apply filters
-pub(crate) fn apply_rpc_filters(
-    account_data: &[u8],
-    filters: &[RpcFilterType],
-) -> SurfpoolResult<bool> {
-    for filter in filters {
-        match filter {
-            RpcFilterType::DataSize(size) => {
-                if account_data.len() as u64 != *size {
-                    return Ok(false);
-                }
-            }
-            RpcFilterType::Memcmp(memcmp_filter) => {
-                // Use the public bytes_match method from solana_client::rpc_filter::Memcmp
-                if !memcmp_filter.bytes_match(account_data) {
-                    return Ok(false); // Content mismatch or out of bounds handled by bytes_match
-                }
-            }
-            RpcFilterType::TokenAccountState => {
-                return Err(SurfpoolError::internal(
-                    "TokenAccountState filter is not supported",
-                ));
-            }
+// Mirrors Agave's `rpc/src/filter.rs` `filter_allows`.
+pub(crate) fn apply_rpc_filters(account_data: &[u8], filters: &[RpcFilterType]) -> bool {
+    filters.iter().all(|filter| match filter {
+        RpcFilterType::DataSize(size) => account_data.len() as u64 == *size,
+        RpcFilterType::Memcmp(compare) => compare.bytes_match(account_data),
+        RpcFilterType::TokenAccountState => {
+            spl_token_2022_interface::state::Account::valid_account_data(account_data)
         }
-    }
-    Ok(true)
+    })
 }
 
 // used in the remote.rs
@@ -4603,27 +4786,17 @@ fn update_programdata_account(
         slot,
     } = upgradeable_loader_state
     {
-        let offset = if upgrade_authority_address.is_some() {
-            UpgradeableLoaderState::size_of_programdata_metadata()
-        } else {
-            UpgradeableLoaderState::size_of_programdata_metadata()
-                - serialized_size(&Pubkey::default()).unwrap() as usize
-        };
-
-        let mut data = bincode::serialize(&UpgradeableLoaderState::ProgramData {
-            upgrade_authority_address: new_authority,
-            slot,
-        })
-        .map_err(|e| {
-            SurfpoolError::invalid_program_account(
-                program_id,
-                format!("Failed to serialize program data: {}", e),
-            )
-        })?;
-
-        data.append(&mut programdata_account.data[offset..].to_vec());
-
-        programdata_account.data = data;
+        programdata_account
+            .set_state(&UpgradeableLoaderState::ProgramData {
+                upgrade_authority_address: new_authority,
+                slot,
+            })
+            .map_err(|e| {
+                SurfpoolError::invalid_program_account(
+                    program_id,
+                    format!("Failed to serialize program data: {}", e),
+                )
+            })?;
 
         Ok(upgrade_authority_address)
     } else {
@@ -4632,15 +4805,6 @@ fn update_programdata_account(
             "Invalid program data account",
         ))
     }
-}
-
-/// Scales a raw token amount by its mint's decimals for `UiTokenAmount::ui_amount`.
-///
-/// `None` when `decimals` is too large for `10^decimals` to fit a `usize`.
-pub fn format_ui_amount(amount: u64, decimals: u8) -> Option<f64> {
-    10_usize
-        .checked_pow(decimals as u32)
-        .map(|divisor| amount as f64 / divisor as f64)
 }
 
 #[cfg(test)]
@@ -4655,7 +4819,7 @@ mod tests {
 
     use async_trait::async_trait;
     use solana_account::Account;
-    use solana_account_decoder::UiAccountEncoding;
+    use solana_account_decoder::{UiAccountEncoding, parse_token::UiTokenAmount};
     use solana_client::{
         nonblocking::rpc_client::RpcClient, rpc_client::RpcClientConfig, rpc_request::RpcRequest,
     };
@@ -4707,7 +4871,7 @@ mod tests {
         async fn send(
             &self,
             request: RpcRequest,
-            _params: serde_json::Value,
+            params: serde_json::Value,
         ) -> ClientResult<serde_json::Value> {
             self.requests.fetch_add(1, Ordering::Relaxed);
 
@@ -4724,6 +4888,22 @@ mod tests {
                     serde_json::to_value(EpochSchedule::without_warmup()).unwrap()
                 }
                 RpcRequest::GetGenesisHash => serde_json::json!(self.genesis_hash.to_string()),
+                // The LastRestartSlot sysvar; the data is 246_464_040 as a little-endian u64.
+                RpcRequest::GetAccountInfo
+                    if params[0] == solana_sysvar::last_restart_slot::ID.to_string() =>
+                {
+                    serde_json::json!({
+                        "context": { "slot": 2 },
+                        "value": {
+                            "lamports": 946_560,
+                            "data": ["KL6wDgAAAAA=", "base64"],
+                            "owner": "Sysvar1111111111111111111111111111111111111",
+                            "executable": false,
+                            "rentEpoch": 0,
+                            "space": 8,
+                        },
+                    })
+                }
                 _ => panic!("unexpected startup RPC request: {request:?}"),
             })
         }
@@ -4776,7 +4956,15 @@ mod tests {
                 .inner,
             expected_hash
         );
-        assert_eq!(requests.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            svm_locker.with_svm_reader(|svm| {
+                svm.inner
+                    .get_sysvar::<solana_sysvar::last_restart_slot::LastRestartSlot>()
+                    .last_restart_slot
+            }),
+            246_464_040
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 4);
     }
 
     #[cfg(feature = "sqlite")]
@@ -5705,15 +5893,18 @@ mod tests {
             .expect("transaction processing should succeed");
 
         let mut account_updates = vec![];
-        let mut got_transaction_notify = false;
+        let mut transaction_notifications = vec![];
 
         for _ in 0..32 {
             match geyser_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(crate::surfnet::GeyserEvent::UpdateAccount(update)) => {
                     account_updates.push(update);
                 }
-                Ok(crate::surfnet::GeyserEvent::NotifyTransaction(_, _)) => {
-                    got_transaction_notify = true;
+                Ok(crate::surfnet::GeyserEvent::NotifyTransaction(event)) => {
+                    transaction_notifications.push((
+                        event.transaction_with_status_meta.transaction.signatures[0],
+                        event.index,
+                    ));
                 }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
@@ -5721,8 +5912,8 @@ mod tests {
         }
 
         assert!(
-            got_transaction_notify,
-            "Expected NotifyTransaction geyser event"
+            transaction_notifications.contains(&(tx_signature, 1)),
+            "Expected transaction Geyser event with index 1 after the synthetic airdrop"
         );
         assert!(
             !account_updates.is_empty(),
@@ -5899,8 +6090,12 @@ mod tests {
         )
         .await;
 
-        let SvmAccessContext { inner: sigs, .. } =
-            locker.get_signatures_for_address_local(&payer_pubkey, None);
+        for _ in 0..locker.with_svm_reader(|svm| svm.finalization_slot_threshold()) {
+            locker.confirm_current_block(&None).await.unwrap();
+        }
+        let SvmAccessContext { inner: sigs, .. } = locker
+            .get_signatures_for_address_local(&payer_pubkey, None)
+            .unwrap();
 
         let row_with_memo = sigs
             .iter()
@@ -5937,8 +6132,10 @@ mod tests {
 
     // Snapshot loading tests
 
+    #[test_case::test_case(false; "best effort")]
+    #[test_case::test_case(true; "strict")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_load_snapshot_basic() {
+    async fn test_load_snapshot_basic(strict: bool) {
         use base64::{Engine, engine::general_purpose};
 
         let (svm, _events_rx, _geyser_rx) = SurfnetSvm::default();
@@ -5963,14 +6160,12 @@ mod tests {
         );
 
         let loaded = locker
-            .load_snapshot(&snapshot, None, CommitmentConfig::confirmed())
+            .load_snapshot_with_options(&snapshot, None, CommitmentConfig::confirmed(), strict)
             .await
             .unwrap();
         assert_eq!(loaded, 1);
 
-        let account = locker
-            .with_svm_reader(|svm| svm.get_account(&pubkey))
-            .unwrap();
+        let account = locker.with_svm_reader(|svm| svm.inner.get_account_no_db(&pubkey));
         assert!(account.is_some());
         let account = account.unwrap();
         assert_eq!(account.lamports, 1_000_000);
@@ -6266,11 +6461,35 @@ mod tests {
         // None value (skipped without remote)
         snapshot.insert(Pubkey::new_unique().to_string(), None);
 
+        // Clock sysvar (rejected: surfpool maintains it)
+        let clock_before = locker.with_svm_reader(|svm| svm.inner.get_sysvar::<Clock>());
+        snapshot.insert(
+            solana_sdk_ids::sysvar::clock::ID.to_string(),
+            Some(AccountSnapshot {
+                lamports: 1_169_280,
+                owner: solana_sdk_ids::sysvar::ID.to_string(),
+                executable: false,
+                rent_epoch: 0,
+                data: general_purpose::STANDARD.encode(
+                    bincode::serialize(&Clock {
+                        slot: 1,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+                parsed_data: None,
+            }),
+        );
+
         let loaded = locker
             .load_snapshot(&snapshot, None, CommitmentConfig::confirmed())
             .await
             .unwrap();
         assert_eq!(loaded, 1);
+        assert_eq!(
+            locker.with_svm_reader(|svm| svm.inner.get_sysvar::<Clock>()),
+            clock_before
+        );
 
         // Only the valid account should exist
         assert!(
@@ -6278,6 +6497,446 @@ mod tests {
                 .with_svm_reader(|svm| svm.get_account(&valid_pubkey))
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    struct SnapshotSender {
+        accounts: BTreeMap<String, AccountSnapshot>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl RpcSender for SnapshotSender {
+        async fn send(
+            &self,
+            request: RpcRequest,
+            params: serde_json::Value,
+        ) -> ClientResult<serde_json::Value> {
+            if self.fail {
+                return Err(solana_rpc_client_api::client_error::ErrorKind::Custom(
+                    "provider unavailable".into(),
+                )
+                .into());
+            }
+            assert_eq!(request, RpcRequest::GetMultipleAccounts);
+            let values: Vec<_> = params[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| {
+                    self.accounts.get(key.as_str().unwrap()).map(|a| {
+                        serde_json::json!({
+                            "lamports": a.lamports, "owner": a.owner, "executable": a.executable,
+                            "rentEpoch": a.rent_epoch, "data": [a.data, "base64"],
+                        })
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({"context": {"slot": 1}, "value": values}))
+        }
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            RpcTransportStats::default()
+        }
+        fn url(&self) -> String {
+            "http://snapshot.example".into()
+        }
+    }
+
+    fn snapshot_test_remote(
+        accounts: BTreeMap<String, AccountSnapshot>,
+        fail: bool,
+    ) -> SurfnetRemoteClient {
+        SurfnetRemoteClient {
+            client: RpcClient::new_sender(
+                SnapshotSender { accounts, fail },
+                RpcClientConfig::default(),
+            )
+            .into(),
+        }
+    }
+
+    fn snapshot_test_locker() -> SurfnetSvmLocker {
+        let (svm, _, _) = SurfnetSvm::default();
+        SurfnetSvmLocker::new(svm)
+    }
+
+    fn snapshot_test_account() -> AccountSnapshot {
+        AccountSnapshot {
+            lamports: 1_000_000,
+            owner: Pubkey::new_unique().to_string(),
+            executable: false,
+            rent_epoch: 0,
+            data: "AQID".into(),
+            parsed_data: None,
+        }
+    }
+
+    fn snapshot_test_live(locker: &SurfnetSvmLocker, key: &str) -> Option<Account> {
+        let key = key.parse::<Pubkey>().unwrap();
+        locker.with_svm_reader(|svm| svm.inner.get_account_no_db(&key))
+    }
+
+    fn snapshot_test_fixture() -> BTreeMap<String, Option<AccountSnapshot>> {
+        serde_json::from_str(include_str!("../tests/assets/program_snapshot.json")).unwrap()
+    }
+
+    fn snapshot_test_fixture_keys(
+        snapshot: &BTreeMap<String, Option<AccountSnapshot>>,
+    ) -> (String, String) {
+        let program = snapshot
+            .iter()
+            .find(|(_, a)| a.as_ref().unwrap().executable)
+            .unwrap()
+            .0
+            .clone();
+        let data = snapshot
+            .iter()
+            .find(|(_, a)| !a.as_ref().unwrap().executable)
+            .unwrap()
+            .0
+            .clone();
+        (program, data)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_hydrates_complete_remote_map_and_rejects_missing_and_rpc_failure()
+     {
+        let first = Pubkey::new_unique().to_string();
+        let second = Pubkey::new_unique().to_string();
+        let snapshot = BTreeMap::from([(first.clone(), None), (second.clone(), None)]);
+        let values = BTreeMap::from([
+            (first.clone(), snapshot_test_account()),
+            (second.clone(), snapshot_test_account()),
+        ]);
+        let initial_locker = snapshot_test_locker();
+        assert_eq!(
+            initial_locker
+                .load_snapshot_with_options(
+                    &snapshot,
+                    Some(&snapshot_test_remote(values.clone(), false)),
+                    CommitmentConfig::confirmed(),
+                    true
+                )
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(
+            snapshot_test_live(&initial_locker, &first).is_some()
+                && snapshot_test_live(&initial_locker, &second).is_some()
+        );
+        let missing = snapshot_test_remote(
+            BTreeMap::from([(first.clone(), values[&first].clone())]),
+            false,
+        );
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(
+                &snapshot,
+                Some(&missing),
+                CommitmentConfig::confirmed(),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&second) && error.to_lowercase().contains("absent"),
+            "{error}"
+        );
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(
+                &snapshot,
+                Some(&snapshot_test_remote(BTreeMap::new(), true)),
+                CommitmentConfig::confirmed(),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&first) && error.contains("upstream fetch failed"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_rejects_null_without_remote_and_invalid_inputs() {
+        let key = Pubkey::new_unique().to_string();
+        let missing = BTreeMap::from([(key.clone(), None)]);
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(&missing, None, CommitmentConfig::confirmed(), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&key) && error.to_lowercase().contains("upstream"),
+            "{error}"
+        );
+        let mut invalid_data = snapshot_test_account();
+        invalid_data.data = "%%%".into();
+        let mut invalid_owner = snapshot_test_account();
+        invalid_owner.owner = "bad-owner".into();
+        let data_key = Pubkey::new_unique().to_string();
+        let owner_key = Pubkey::new_unique().to_string();
+        let snapshot = BTreeMap::from([
+            ("invalid-key".into(), Some(snapshot_test_account())),
+            (data_key.clone(), Some(invalid_data)),
+            (owner_key.clone(), Some(invalid_owner)),
+        ]);
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(&snapshot, None, CommitmentConfig::confirmed(), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        for part in ["invalid-key", &data_key, &owner_key, "base64", "owner"] {
+            assert!(error.contains(part), "missing {part}: {error}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_rejects_invalid_executable_installation() {
+        let key = Pubkey::new_unique().to_string();
+        let mut program = snapshot_test_account();
+        program.owner = solana_sdk_ids::bpf_loader::id().to_string();
+        program.executable = true;
+        let snapshot = BTreeMap::from([(key.clone(), Some(program))]);
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(&snapshot, None, CommitmentConfig::confirmed(), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&key) && error.contains("failed to set account"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_requires_local_upgradeable_programdata() {
+        let snapshot = snapshot_test_fixture();
+        let (program, data) = snapshot_test_fixture_keys(&snapshot);
+        let missing = BTreeMap::from([(program.clone(), snapshot[&program].clone())]);
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(&missing, None, CommitmentConfig::confirmed(), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&program) && error.contains(&data), "{error}");
+        let locker = snapshot_test_locker();
+        assert_eq!(
+            locker
+                .load_snapshot_with_options(&snapshot, None, CommitmentConfig::confirmed(), true)
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(
+            snapshot_test_live(&locker, &program).is_some()
+                && snapshot_test_live(&locker, &data).is_some()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_requires_remote_upgradeable_programdata() {
+        let fixture = snapshot_test_fixture();
+        let (program, data) = snapshot_test_fixture_keys(&fixture);
+        let snapshot = BTreeMap::from([(program.clone(), None)]);
+        let values: BTreeMap<_, _> = fixture.into_iter().map(|(k, v)| (k, v.unwrap())).collect();
+        let missing = snapshot_test_remote(
+            BTreeMap::from([(program.clone(), values[&program].clone())]),
+            false,
+        );
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(
+                &snapshot,
+                Some(&missing),
+                CommitmentConfig::confirmed(),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&program) && error.contains(&data), "{error}");
+        let locker = snapshot_test_locker();
+        locker
+            .load_snapshot_with_options(
+                &snapshot,
+                Some(&snapshot_test_remote(values, false)),
+                CommitmentConfig::confirmed(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            snapshot_test_live(&locker, &program).is_some()
+                && snapshot_test_live(&locker, &data).is_some()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_does_not_require_guessed_programdata_for_legacy_executable()
+    {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let fixture = snapshot_test_fixture();
+        let (_, data_key) = snapshot_test_fixture_keys(&fixture);
+        let programdata = fixture[&data_key].as_ref().unwrap();
+        let data = STANDARD.decode(&programdata.data).unwrap();
+        let key = Pubkey::new_unique().to_string();
+        let program = AccountSnapshot {
+            lamports: 20_580_720,
+            owner: solana_sdk_ids::bpf_loader::id().to_string(),
+            executable: true,
+            rent_epoch: 0,
+            data: STANDARD.encode(&data[UpgradeableLoaderState::size_of_programdata_metadata()..]),
+            parsed_data: None,
+        };
+        let snapshot = BTreeMap::from([(key.clone(), None)]);
+        let locker = snapshot_test_locker();
+        locker
+            .load_snapshot_with_options(
+                &snapshot,
+                Some(&snapshot_test_remote(
+                    BTreeMap::from([(key.clone(), program)]),
+                    false,
+                )),
+                CommitmentConfig::confirmed(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(snapshot_test_live(&locker, &key).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_reports_remote_executable_installation_failure() {
+        let key = Pubkey::new_unique().to_string();
+        let mut program = snapshot_test_account();
+        program.owner = solana_sdk_ids::bpf_loader::id().to_string();
+        program.executable = true;
+        let snapshot = BTreeMap::from([(key.clone(), None)]);
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(
+                &snapshot,
+                Some(&snapshot_test_remote(
+                    BTreeMap::from([(key.clone(), program)]),
+                    false,
+                )),
+                CommitmentConfig::confirmed(),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&key) && error.contains("failed to set account"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_rejects_malformed_live_programdata() {
+        let mut snapshot = snapshot_test_fixture();
+        let (program, data) = snapshot_test_fixture_keys(&snapshot);
+        snapshot.insert(data.clone(), Some(snapshot_test_account()));
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(&snapshot, None, CommitmentConfig::confirmed(), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&program)
+                && error.contains(&data)
+                && error.contains("invalid ProgramData"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_rejects_remote_executable_shadowed_by_live_non_executable() {
+        let fixture = snapshot_test_fixture();
+        let (program, data) = snapshot_test_fixture_keys(&fixture);
+        let local = snapshot_test_account();
+        let locker = snapshot_test_locker();
+        locker
+            .load_snapshot(
+                &BTreeMap::from([(program.clone(), Some(local.clone()))]),
+                None,
+                CommitmentConfig::confirmed(),
+            )
+            .await
+            .unwrap();
+        let values = fixture
+            .into_iter()
+            .map(|(key, value)| (key, value.unwrap()))
+            .collect();
+        let error = locker
+            .load_snapshot_with_options(
+                &BTreeMap::from([(program.clone(), None)]),
+                Some(&snapshot_test_remote(values, false)),
+                CommitmentConfig::confirmed(),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&program) && error.contains("requested executable is not executable"),
+            "{error}"
+        );
+        let live_program = snapshot_test_live(&locker, &program).unwrap();
+        assert!(!live_program.executable);
+        assert_eq!(live_program.data, vec![1, 2, 3]);
+        assert!(snapshot_test_live(&locker, &data).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_snapshot_strict_requires_explicit_mint_but_not_implicitly_fetched_mint() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use solana_program_pack::Pack;
+        use spl_token_interface::state::{Account as TokenAccount, AccountState};
+
+        let mint = Pubkey::new_unique();
+        let token = Pubkey::new_unique().to_string();
+        let mut data = vec![0; TokenAccount::LEN];
+        TokenAccount {
+            mint,
+            owner: Pubkey::new_unique(),
+            state: AccountState::Initialized,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut data);
+        let mut token_account = snapshot_test_account();
+        token_account.owner = spl_token_interface::id().to_string();
+        token_account.data = STANDARD.encode(data);
+        let values = BTreeMap::from([(token.clone(), token_account)]);
+        let snapshot = BTreeMap::from([(token.clone(), None)]);
+        let first_locker = snapshot_test_locker();
+        first_locker
+            .load_snapshot_with_options(
+                &snapshot,
+                Some(&snapshot_test_remote(values.clone(), false)),
+                CommitmentConfig::confirmed(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(snapshot_test_live(&first_locker, &token).is_some());
+        assert!(snapshot_test_live(&first_locker, &mint.to_string()).is_none());
+        let explicit = BTreeMap::from([(token.clone(), None), (mint.to_string(), None)]);
+        let error = snapshot_test_locker()
+            .load_snapshot_with_options(
+                &explicit,
+                Some(&snapshot_test_remote(values, false)),
+                CommitmentConfig::confirmed(),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&mint.to_string()) && error.contains("absent from upstream"),
+            "{error}"
         );
     }
 
@@ -6323,6 +6982,11 @@ mod tests {
                 ),
             )
             .unwrap();
+        // Finalize the slot, so that the default commitment lists it.
+        svm.latest_epoch_info.absolute_slot = svm
+            .latest_epoch_info
+            .absolute_slot
+            .max(slot + svm.finalization_slot_threshold());
     }
 
     fn seed_signature_history(
@@ -6360,6 +7024,7 @@ mod tests {
     ) -> Vec<String> {
         locker
             .get_signatures_for_address_local(pubkey, config)
+            .unwrap()
             .inner
             .iter()
             .map(|s| s.signature.clone())
@@ -6607,6 +7272,24 @@ mod tests {
         assert_eq!(sigs[3], sig_s5_a.to_string());
     }
 
+    /// `minContextSlot` bounds the slot a read answers for, not which signatures it lists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn min_context_slot_does_not_filter_signatures() {
+        let (svm, _events_rx, _geyser_rx) = SurfnetSvm::default();
+        let locker = SurfnetSvmLocker::new(svm);
+        let pubkey = Pubkey::new_unique();
+        let sig = Signature::new_unique();
+        seed_signature_history(&locker, &pubkey, &[(5, vec![sig])]);
+
+        let config = RpcSignaturesForAddressConfig {
+            min_context_slot: Some(10),
+            ..Default::default()
+        };
+        let sigs = fetch_signature_strings(&locker, &pubkey, Some(&config));
+
+        assert_eq!(sigs, vec![sig.to_string()]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_signatures_for_address_ordering_missing_block_header() {
         let (svm, _events_rx, _geyser_rx) = SurfnetSvm::default();
@@ -6623,7 +7306,9 @@ mod tests {
             // No block header stored — should not panic
         });
 
-        let result = locker.get_signatures_for_address_local(&pubkey, None);
+        let result = locker
+            .get_signatures_for_address_local(&pubkey, None)
+            .unwrap();
 
         // Both transactions should be returned regardless
         assert_eq!(result.inner.len(), 2);
@@ -7097,7 +7782,7 @@ mod tests {
         assert_eq!(translated.before.as_deref(), Some(sig_before.as_str()));
         assert_eq!(translated.until.as_deref(), Some(sig_until.as_str()));
         assert_eq!(translated.limit, Some(42));
-        assert_eq!(translated.min_context_slot, Some(7));
+        assert_eq!(translated.min_context_slot, None);
     }
 
     #[test]
@@ -7215,13 +7900,180 @@ mod tests {
         assert_eq!(result.inner, expected_hash);
     }
 
-    #[test]
-    fn test_format_ui_amount_scales_by_decimals() {
-        assert_eq!(format_ui_amount(0, 0), Some(0.0));
-        assert_eq!(format_ui_amount(1_500_000, 6), Some(1.5));
-        assert_eq!(format_ui_amount(42, 0), Some(42.0));
-        // `Mint::decimals` is an unvalidated u8; 10^decimals stops fitting a usize well
-        // before 255, and the field is Option<f64> so those mints have somewhere to land.
-        assert_eq!(format_ui_amount(1, 255), None);
+    /// A token account the transaction closes is in its pre token balances only: a validator
+    /// reads the post ones from the accounts after execution, where it no longer exists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_token_account_has_no_post_token_balance() {
+        use crossbeam_channel::unbounded;
+        use solana_program_pack::Pack;
+        use spl_token_interface::state::{Account as TokenAccount, AccountState, Mint};
+
+        let (svm, _events_rx, _geyser_rx) = SurfnetSvm::default();
+        let locker = SurfnetSvmLocker::new(svm);
+        let owner = Keypair::new();
+        let (mint, token_account) = (Pubkey::new_unique(), Pubkey::new_unique());
+        // `missing_mint` is never created, so its token account's mint cannot be loaded.
+        let (missing_mint, source, destination, closed_later) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let _ = locker
+            .airdrop(&owner.pubkey(), 1_000_000_000)
+            .expect("airdrop should succeed");
+        locker.with_svm_writer(|svm| {
+            let mut account = |pubkey, data: Vec<u8>| {
+                let lamports = svm.inner.minimum_balance_for_rent_exemption(data.len());
+                svm.set_account(
+                    pubkey,
+                    Account {
+                        lamports,
+                        data,
+                        owner: spl_token_interface::ID,
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                )
+                .unwrap();
+            };
+            let mut mint_data = vec![0; Mint::LEN];
+            Mint {
+                is_initialized: true,
+                decimals: 6,
+                ..Default::default()
+            }
+            .pack_into_slice(&mut mint_data);
+            account(&mint, mint_data);
+            for (pubkey, mint) in [
+                (&token_account, mint),
+                (&source, mint),
+                (&destination, missing_mint),
+                (&closed_later, mint),
+            ] {
+                let mut token_data = vec![0; TokenAccount::LEN];
+                TokenAccount {
+                    mint,
+                    owner: owner.pubkey(),
+                    state: AccountState::Initialized,
+                    ..Default::default()
+                }
+                .pack_into_slice(&mut token_data);
+                account(pubkey, token_data);
+            }
+        });
+        let process = async |instruction| {
+            let message = Message::new_with_blockhash(
+                &[instruction],
+                Some(&owner.pubkey()),
+                &locker.latest_absolute_blockhash(),
+            );
+            let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(message), &[&owner])
+                .expect("transaction should sign");
+            let signature = tx.signatures[0];
+            let (status_tx, _status_rx) = unbounded();
+            locker
+                .process_transaction(&None, tx, status_tx, true, true)
+                .await
+                .expect("transaction processing should succeed");
+            locker.with_svm_reader(|svm| {
+                let (transaction, _) = svm
+                    .transactions
+                    .get(&signature.to_string())
+                    .unwrap()
+                    .expect("the transaction status should be stored")
+                    .expect_processed()
+                    .clone();
+                transaction.meta
+            })
+        };
+        let decimals = |balances: Option<Vec<TransactionTokenBalance>>| {
+            balances.map(|balances| {
+                balances
+                    .iter()
+                    .map(|balance| balance.ui_token_amount.decimals)
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        let close = |token_account| {
+            spl_token_interface::instruction::close_account(
+                &spl_token_interface::ID,
+                &token_account,
+                &owner.pubkey(),
+                &owner.pubkey(),
+                &[],
+            )
+            .unwrap()
+        };
+
+        let meta = process(close(token_account)).await;
+        assert_eq!(
+            (
+                meta.status,
+                decimals(meta.pre_token_balances),
+                meta.post_token_balances
+            ),
+            (Ok(()), Some(vec![6]), Some(vec![]))
+        );
+
+        // A failed transaction keeps the balances of the token accounts whose mint loads.
+        let transfer = spl_token_interface::instruction::transfer(
+            &spl_token_interface::ID,
+            &source,
+            &destination,
+            &owner.pubkey(),
+            &[],
+            1,
+        )
+        .unwrap();
+        let meta = process(transfer).await;
+        assert_eq!(
+            (meta.status.is_err(), decimals(meta.pre_token_balances)),
+            (true, Some(vec![6]))
+        );
+
+        // A mint that fails to load leaves its entry out instead of losing the status.
+        locker.with_svm_writer(|svm| svm.token_mints = Box::new(FailingMints));
+        let meta = process(close(closed_later)).await;
+        assert_eq!(
+            (meta.status, meta.pre_token_balances),
+            (Ok(()), Some(vec![]))
+        );
+    }
+
+    use crate::{
+        storage::{Storage, StorageError, StorageResult},
+        types::MintAccount,
+    };
+
+    #[derive(Clone)]
+    struct FailingMints;
+
+    impl Storage<String, MintAccount> for FailingMints {
+        fn store(&mut self, _: String, _: MintAccount) -> StorageResult<()> {
+            Ok(())
+        }
+        fn clear(&mut self) -> StorageResult<()> {
+            Ok(())
+        }
+        fn get(&self, _: &String) -> StorageResult<Option<MintAccount>> {
+            Err(StorageError::LockError)
+        }
+        fn take(&mut self, _: &String) -> StorageResult<Option<MintAccount>> {
+            Err(StorageError::LockError)
+        }
+        fn keys(&self) -> StorageResult<Vec<String>> {
+            Err(StorageError::LockError)
+        }
+        fn into_iter(&self) -> StorageResult<Box<dyn Iterator<Item = (String, MintAccount)> + '_>> {
+            Err(StorageError::LockError)
+        }
+        fn count(&self) -> StorageResult<u64> {
+            Err(StorageError::LockError)
+        }
+        fn clone_box(&self) -> Box<dyn Storage<String, MintAccount>> {
+            Box::new(self.clone())
+        }
     }
 }

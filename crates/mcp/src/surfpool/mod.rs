@@ -19,8 +19,15 @@ use start_surfnet::StartSurfnetResponse;
 use surfpool_core::{
     scenarios::{
         TemplateRegistry,
-        protocols::pump::v1::graduation_builder::{
-            build_pump_graduation_scenario, pump_graduation_addresses,
+        protocols::{
+            phoenix_eternal::v1::{
+                market::phoenix_markets,
+                state_builder::PHOENIX_PERP_ASSET_MAP,
+                trader::{MarginView, TraderPositions, trader_positions},
+            },
+            pump::v1::graduation_builder::{
+                build_pump_graduation_scenario, pump_graduation_addresses,
+            },
         },
     },
     solana_account::Account,
@@ -89,6 +96,7 @@ fn compact_template_json(template: &surfpool_types::OverrideTemplate) -> serde_j
         "description": template.description,
         "protocol": template.protocol,
         "accountType": template.account_type,
+        "rawLayout": template.raw_layout,
         "properties": template.properties,
         "address": template.address,
         "constants": constants,
@@ -152,6 +160,39 @@ pub struct GetTemplateParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPhoenixMarketsParams {
+    #[schemars(
+        description = "The port of the target running local surfnet instance (e.g., 8899, 18899, 28899, etc.). Omit to use the default port, 8899."
+    )]
+    pub surfnet_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPhoenixTraderPositionsParams {
+    #[schemars(description = "The address of the trader's Phoenix Trader account.")]
+    pub trader: String,
+    #[schemars(
+        description = "The port of the target running local surfnet instance (e.g., 8899, 18899, 28899, etc.). Omit to use the default port, 8899."
+    )]
+    pub surfnet_port: Option<u16>,
+    #[schemars(
+        description = "Markets to move for marginAfterMoves, each { symbol, targetTicks } with targetTicks a decimal string or a number, the ticks phoenix-market-move takes. Omit for none."
+    )]
+    #[serde(default)]
+    pub moves: Vec<PhoenixMove>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoenixMove {
+    pub symbol: String,
+    /// A decimal string or a JSON number.
+    pub target_ticks: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct StartSurfnetWithTokenAccountsParams {
     #[schemars(
         description = "A list of accounts to create or fund. For each account, an optional owner can be specified; if omitted, a new wallet is generated. Token parameters include the mint, program ID, and amount."
@@ -172,7 +213,9 @@ pub struct CallSurfnetRpcParams {
         A list of all the RPC methods available can be found at str:///rpc_endpoints"
     )]
     pub method: String,
-    #[schemars(description = "The parameters to pass to the RPC method")]
+    #[schemars(
+        description = "The parameters to pass to the RPC method. Wrap every value at every depth by its type: a string as {\"String\":\"...\"}, a whole number as {\"Number\":5}, a boolean as {\"Bool\":true}, a list as {\"Array\":[...]} and an object as {\"Object\":{\"key\":<wrapped value>}}; object keys stay plain. Example for getProgramAccounts with a filter: [{\"String\":\"<program id>\"},{\"Object\":{\"encoding\":{\"String\":\"base64\"},\"filters\":{\"Array\":[{\"Object\":{\"memcmp\":{\"Object\":{\"offset\":{\"Number\":0},\"bytes\":{\"String\":\"<base58>\"}}}}}]}}}]"
+    )]
     pub params: Vec<JsonValue>,
 }
 
@@ -287,6 +330,22 @@ pub struct StartSurfnetWithTokenAccountsResponse {
     pub error: Option<String>,
 }
 
+/// The successful token account updates and the failed ones' errors: a failure is
+/// reported, never dropped. With no success at all there is no success list.
+fn collect_token_results(
+    results: Vec<SetTokenAccountsResponse>,
+) -> (Option<Vec<SetAccountSuccess>>, Option<String>) {
+    let mut accounts = Vec::new();
+    let mut errors = Vec::new();
+    for result in results {
+        accounts.extend(result.success.into_iter().flatten());
+        errors.extend(result.error);
+    }
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    let accounts = (error.is_none() || !accounts.is_empty()).then_some(accounts);
+    (accounts, error)
+}
+
 impl StartSurfnetWithTokenAccountsResponse {
     pub fn success(data: StartSurfnetWithTokenAccountsSuccess) -> Self {
         Self {
@@ -355,7 +414,7 @@ impl RegisterScenarioResponse {
 
 fn scenario_tool_error(message: String) -> CallToolResult {
     let response = RegisterScenarioResponse::error(message);
-    CallToolResult::success(vec![Content::text(
+    CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string(&response).unwrap_or_default(),
     )])
 }
@@ -400,15 +459,24 @@ impl TokenAddressResponse {
 }
 
 impl Surfpool {
-    /// Reads through the surfnet's own RPC: local state wins, only missing
-    /// accounts fall back to its remote source.
     async fn fetch_surfnet_accounts(
         &self,
         surfnet_port: Option<u16>,
         pubkeys: &[Pubkey],
     ) -> Result<Vec<Option<Account>>, String> {
         let port = surfnet_port.unwrap_or(DEFAULT_RPC_PORT);
-        let client = SurfnetRemoteClient::new(format!("http://127.0.0.1:{port}"));
+        self.fetch_accounts_at(&format!("http://127.0.0.1:{port}"), pubkeys)
+            .await
+    }
+
+    /// Reads through the surfnet's own RPC: local state wins, only missing
+    /// accounts fall back to its remote source.
+    async fn fetch_accounts_at(
+        &self,
+        rpc_url: &str,
+        pubkeys: &[Pubkey],
+    ) -> Result<Vec<Option<Account>>, String> {
+        let client = SurfnetRemoteClient::new(rpc_url);
         let accounts = client
             .get_multiple_accounts(pubkeys, CommitmentConfig::confirmed())
             .await
@@ -418,6 +486,25 @@ impl Surfpool {
             .into_iter()
             .map(|result| result.map_account().ok())
             .collect())
+    }
+
+    /// The RPC URL Studio plays scenarios on, from the same `/config` its pages read.
+    async fn studio_rpc_url(&self, studio_url: &str) -> Result<String, String> {
+        let endpoint = format!("{studio_url}/config");
+        let config = async {
+            reqwest::get(&endpoint)
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await
+        }
+        .await
+        .map_err(|error| format!("Failed to read Studio's config at {endpoint}: {error}"))?;
+        config
+            .get("rpc_url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("Studio's config at {endpoint} has no rpc_url"))
     }
 
     async fn stage_scenario(&self, scenario: Scenario) -> Result<CallToolResult, McpError> {
@@ -438,7 +525,7 @@ impl Surfpool {
                     "Failed to load scenarios at {endpoint}: {error}"
                 ));
                 let json = serde_json::to_string(&response).unwrap_or_default();
-                return Ok(CallToolResult::success(vec![Content::text(json)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
             }
         };
         let status = response.status();
@@ -449,7 +536,7 @@ impl Surfpool {
                     "Failed to read response text: {error}"
                 ));
                 let json = serde_json::to_string(&response).unwrap_or_default();
-                return Ok(CallToolResult::success(vec![Content::text(json)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
             }
         };
         let response: serde_json::Value = match serde_json::from_str(&body) {
@@ -459,7 +546,7 @@ impl Surfpool {
                     "Failed to parse JSON response: {error}. Response: {body}"
                 ));
                 let json = serde_json::to_string(&response).unwrap_or_default();
-                return Ok(CallToolResult::success(vec![Content::text(json)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
             }
         };
         if status == reqwest::StatusCode::CONFLICT {
@@ -468,12 +555,12 @@ impl Surfpool {
                 scenario.id
             ));
             let json = serde_json::to_string(&response).unwrap_or_default();
-            return Ok(CallToolResult::success(vec![Content::text(json)]));
+            return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
         }
         if let Some(error) = response.get("error") {
             let response = RegisterScenarioResponse::error(format!("RPC error: {error}"));
             let json = serde_json::to_string(&response).unwrap_or_default();
-            return Ok(CallToolResult::success(vec![Content::text(json)]));
+            return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
         }
 
         let scenario_id = response
@@ -486,7 +573,7 @@ impl Surfpool {
         );
         let response = RegisterScenarioResponse::success(url);
         let json = serde_json::to_string(&response).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 }
 
@@ -508,7 +595,7 @@ impl Surfpool {
             Err(e) => {
                 let response = StartSurfnetResponse::error(e);
                 let json_str = serde_json::to_string(&response).unwrap_or_default();
-                return Ok(CallToolResult::success(vec![Content::text(json_str)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]));
             }
         };
 
@@ -523,13 +610,13 @@ impl Surfpool {
         }
 
         let json_str = serde_json::to_string(&res).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json_str)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 
     /// Sets token balances for multiple accounts in your local Solana network (surfnet).
     /// This method is exposed as a tool and can be invoked remotely.
     #[tool(
-        description = "Sets token balances for one or more accounts on a local Solana network. Supports both SOL and SPL tokens."
+        description = "Sets token balances for one or more accounts on a local Solana network. Supports SOL and SPL tokens. If token_amount is omitted, the default is 100,000 tokens (100,000 SOL for SOL)."
     )]
     async fn set_token_accounts(
         &self,
@@ -563,21 +650,19 @@ impl Surfpool {
             }
         }
 
-        let response = SetTokenAccountsResponse::success(
-            results
-                .into_iter()
-                .filter_map(|r| r.success)
-                .flatten()
-                .collect(),
-        );
+        let (accounts, error) = collect_token_results(results);
+        let response = SetTokenAccountsResponse {
+            success: accounts,
+            error,
+        };
         let json_str = serde_json::to_string(&response).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json_str)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 
     /// Starts a new local Solana network and sets token balances on it.
     /// This is a convenience method that combines `start_surfnet` and `set_token_accounts`.
     #[tool(
-        description = "Starts a new local Solana network and sets token balances for one or more accounts. This combines `start_surfnet` and `set_token_accounts`."
+        description = "Starts a new local Solana network and sets token balances for one or more accounts. This combines `start_surfnet` and `set_token_accounts`; omitted token_amount defaults to 100,000 tokens (100,000 SOL for SOL)."
     )]
     async fn start_surfnet_with_token_accounts(
         &self,
@@ -588,7 +673,7 @@ impl Surfpool {
             Err(e) => {
                 let response = StartSurfnetWithTokenAccountsResponse::error(e);
                 let json_str = serde_json::to_string(&response).unwrap_or_default();
-                return Ok(CallToolResult::success(vec![Content::text(json_str)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]));
             }
         };
 
@@ -609,7 +694,7 @@ impl Surfpool {
                         .unwrap_or_else(|| "Unknown error starting surfnet".to_string())
                 ));
                 let json_str = serde_json::to_string(&response).unwrap_or_default();
-                return Ok(CallToolResult::success(vec![Content::text(json_str)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]));
             }
         };
 
@@ -641,18 +726,16 @@ impl Surfpool {
             }
         }
 
-        let response =
+        let (accounts, error) = collect_token_results(results);
+        let mut response =
             StartSurfnetWithTokenAccountsResponse::success(StartSurfnetWithTokenAccountsSuccess {
                 surfnet_url,
                 surfnet_id,
-                accounts: results
-                    .into_iter()
-                    .filter_map(|r| r.success)
-                    .flatten()
-                    .collect(),
+                accounts: accounts.unwrap_or_default(),
             });
+        response.error = error;
         let json_str = serde_json::to_string(&response).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json_str)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 
     /// Calls any RPC method on a running surfnet instance.
@@ -697,7 +780,7 @@ impl Surfpool {
                     surfnet_endpoint, e
                 ));
                 let json_str = serde_json::to_string(&response).unwrap_or_default();
-                return Ok(CallToolResult::success(vec![Content::text(json_str)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]));
             }
         };
 
@@ -707,7 +790,7 @@ impl Surfpool {
                 let response =
                     SurfnetRpcCallResponse::error(format!("Failed to read response text: {}", e));
                 let json_str = serde_json::to_string(&response).unwrap_or_default();
-                return Ok(CallToolResult::success(vec![Content::text(json_str)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]));
             }
         };
 
@@ -719,14 +802,14 @@ impl Surfpool {
                     e, response_text
                 ));
                 let json_str = serde_json::to_string(&response).unwrap_or_default();
-                return Ok(CallToolResult::success(vec![Content::text(json_str)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]));
             }
         };
 
         if let Some(error) = rpc_response.get("error") {
             let response = SurfnetRpcCallResponse::error(format!("RPC error: {}", error));
             let json_str = serde_json::to_string(&response).unwrap_or_default();
-            return Ok(CallToolResult::success(vec![Content::text(json_str)]));
+            return Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]));
         }
 
         // Extract the result
@@ -737,12 +820,12 @@ impl Surfpool {
 
         let response = SurfnetRpcCallResponse::success(call_params.method, result);
         let json_str = serde_json::to_string(&response).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json_str)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 
     #[tool(description = r#"
         Creates a Scenario - a list of account state overrides applied at specific slots.
-        Returns a URL to Surfpool Studio for testing. 1 slot = 400ms.
+        Returns a URL to Surfpool Studio for testing. 1 slot = the surfnet's slot time (250ms by default, set with `--slot-time`).
 
         ⚠️ CRITICAL JSON FORMAT RULES:
         - The `overrides` field MUST be a JSON array [], NOT a JSON string
@@ -759,6 +842,7 @@ impl Surfpool {
         2. `values` keys MUST be from the template's `properties` array
         3. For PDA addresses, DO NOT provide `account` - it will be generated from template + values
         4. For constant_ref properties (like feed_id), the value MUST come from search_constant_options results
+        5. For dynamic_ref properties, the value MUST come from the tool named in the property's `source` (e.g. list_phoenix_markets)
 
         CORRECT JSON STRUCTURE FOR PYTH PRICE FEED:
         {
@@ -792,7 +876,7 @@ impl Surfpool {
         // Validate all templateIds exist in the registry
         // The registry lock must not be held across the HTTP await below, so the
         // validation runs in its own scope and only its outcome escapes
-        let validation_error: Option<String> = {
+        let (validation_error, phoenix_symbols) = {
             let registry = self.template_registry.read().map_err(|_| {
                 use std::borrow::Cow;
                 McpError {
@@ -804,6 +888,7 @@ impl Surfpool {
 
             let mut invalid_templates: Vec<String> = Vec::new();
             let mut validation_errors: Vec<String> = Vec::new();
+            let mut phoenix_symbols: Vec<(String, String)> = Vec::new();
 
             for override_instance in &mut scenario.overrides {
                 // Check if template exists
@@ -864,6 +949,34 @@ impl Surfpool {
 
                     // Validate constant_ref values against template constants
                     for prop in &template.properties {
+                        if prop.is_dynamic_ref() {
+                            let value = override_instance
+                                .values
+                                .get(&prop.path)
+                                .and_then(|value| value.as_str())
+                                .filter(|value| !value.is_empty());
+                            if let Some(symbol) = value
+                                && prop.source_name() == Some("list_phoenix_markets")
+                            {
+                                phoenix_symbols.push((
+                                    format!(
+                                        "Override '{}' (template '{}')",
+                                        override_instance.id, override_instance.template_id
+                                    ),
+                                    symbol.to_string(),
+                                ));
+                            }
+                            if value.is_none() {
+                                validation_errors.push(format!(
+                                    "Override '{}' (template '{}'): Missing required value for '{}'. Resolve it with the `{}` tool and pass it as a non-empty string.",
+                                    override_instance.id,
+                                    override_instance.template_id,
+                                    prop.path,
+                                    prop.source_name().unwrap_or("source")
+                                ));
+                            }
+                            continue;
+                        }
                         if prop.is_constant_ref() {
                             if let Some(constant_name) = prop.constant_name() {
                                 if let Some(constant_def) = template.constants.get(constant_name) {
@@ -937,7 +1050,7 @@ impl Surfpool {
                 }
             }
 
-            if !invalid_templates.is_empty() {
+            let validation_error = if !invalid_templates.is_empty() {
                 let valid_ids: Vec<String> = registry.list_ids();
                 Some(format!(
                     "Invalid templateId(s): {:?}. You MUST use templateIds from get_override_templates. Valid IDs are: {:?}",
@@ -950,13 +1063,40 @@ impl Surfpool {
                 ))
             } else {
                 None
+            };
+            (validation_error, phoenix_symbols)
+        };
+
+        // Play only warns about an unknown market symbol, so check it while the caller can fix it,
+        // on the surfnet Studio plays the scenario on. If the market list cannot be read, the
+        // scenario is staged unchecked.
+        let validation_error = match validation_error {
+            None if !phoenix_symbols.is_empty() => {
+                let studio_url = format!(
+                    "http://127.0.0.1:{}",
+                    CHANGE_TO_DEFAULT_STUDIO_PORT_ONCE_SUPERVISOR_MERGED
+                );
+                let listing = async {
+                    let rpc_url = self.studio_rpc_url(&studio_url).await?;
+                    self.list_phoenix_markets_at(&rpc_url).await
+                }
+                .await;
+                match listing {
+                    Ok(listing) => {
+                        let errors = unlisted_phoenix_symbols(&listing, &phoenix_symbols);
+                        (!errors.is_empty())
+                            .then(|| format!("Validation errors:\n{}", errors.join("\n")))
+                    }
+                    Err(_) => None,
+                }
             }
+            validation_error => validation_error,
         };
 
         if let Some(message) = validation_error {
             let response = RegisterScenarioResponse::error(message);
             let json_str = serde_json::to_string(&response).unwrap_or_default();
-            return Ok(CallToolResult::success(vec![Content::text(json_str)]));
+            return Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]));
         }
 
         self.stage_scenario(scenario).await
@@ -1023,8 +1163,112 @@ impl Surfpool {
         self.stage_scenario(preparation.scenario).await
     }
 
+    async fn list_phoenix_markets_at(&self, rpc_url: &str) -> Result<serde_json::Value, String> {
+        let perp_asset_map = PHOENIX_PERP_ASSET_MAP;
+        let maps = self.fetch_accounts_at(rpc_url, &[perp_asset_map]).await?;
+        let map_account = maps[0].as_ref().ok_or_else(|| {
+            format!("Phoenix PerpAssetMap account {perp_asset_map} was not found on the surfnet")
+        })?;
+        let markets =
+            phoenix_markets(perp_asset_map, map_account).map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({
+            "perpAssetMap": perp_asset_map.to_string(),
+            "count": markets.len(),
+            "symbols": markets.iter().map(|market| &market.symbol).collect::<Vec<_>>(),
+            "markets": markets
+                .iter()
+                .map(|market| {
+                    serde_json::json!({
+                        "symbol": market.symbol,
+                        "orderbook": market.orderbook.to_string(),
+                        "markTicks": market.mark_ticks,
+                        "tickSize": market.tick_size,
+                        "baseLotDecimals": market.base_lot_decimals,
+                        "maintenanceRiskFactorBps": market.risk_factors[0],
+                        "backstopRiskFactorBps": market.risk_factors[1],
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }))
+    }
+
     #[tool(
-        description = "Lists all override templates as a light index: {id, name, description, protocol, accountType, tags, hasLlmContext}. Call this first to pick a templateId, then get_override_template for that one template's full detail (properties, address, llmContext). Constants are resolved with search_constant_options."
+        description = "Lists the Phoenix Eternal perp markets in the PerpAssetMap of the local VM, so the catalog reflects current state rather than a hardcoded snapshot. Each market comes with its symbol, its orderbook account address, its current mark price in ticks (markTicks), its tick size in quote lots per base lot (tickSize), its signed base lot decimals (baseLotDecimals), its maintenance risk factor (maintenanceRiskFactorBps) and the backstop risk factor a maintenance factor must stay above (backstopRiskFactorBps). Use it to resolve a market given by symbol or by orderbook address to the symbol the Phoenix templates take, and compute relative changes (such as a 40% mark drop) from markTicks. USD per base unit = markTicks * tickSize * 10^(baseLotDecimals - 6). Never read or decode the PerpAssetMap account yourself: it is 1.6 MB."
+    )]
+    async fn list_phoenix_markets(
+        &self,
+        Parameters(params): Parameters<ListPhoenixMarketsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match self
+            .list_phoenix_markets_at(&format!(
+                "http://127.0.0.1:{}",
+                params.surfnet_port.unwrap_or(DEFAULT_RPC_PORT)
+            ))
+            .await
+        {
+            Ok(payload) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                payload.to_string(),
+            )])),
+            Err(error) => Ok(scenario_tool_error(error)),
+        }
+    }
+
+    async fn list_phoenix_trader_positions_at(
+        &self,
+        rpc_url: &str,
+        trader: &str,
+        moves: &[PhoenixMove],
+    ) -> Result<serde_json::Value, String> {
+        let trader = Pubkey::from_str(trader.trim())
+            .map_err(|_| format!("'{trader}' is not a valid Phoenix Trader account address"))?;
+        let moves = moves
+            .iter()
+            .map(|moved| {
+                let ticks = match &moved.target_ticks {
+                    serde_json::Value::String(text) => text.trim().parse().ok(),
+                    serde_json::Value::Number(number) => number.as_u64(),
+                    _ => None,
+                };
+                ticks
+                    .map(|ticks| (moved.symbol.clone(), ticks))
+                    .ok_or_else(|| {
+                        format!("targetTicks of {} must be a whole number", moved.symbol)
+                    })
+            })
+            .collect::<Result<Vec<(String, u64)>, String>>()?;
+        let positions = trader_positions(SurfnetRemoteClient::new(rpc_url), trader, &moves)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(trader_positions_json(&trader, &positions))
+    }
+
+    #[tool(
+        description = "Lists the markets where one Phoenix Eternal trader holds a position, as Phoenix's Hawkeye program reports them on a copy of the surfnet's state, sorted by symbol. Each position comes with its market symbol, its orderbook address, its side (long or short), its size in base lots (baseLots) and its maintenance margin in quote lots (maintenanceMarginQuoteLots), both decimal strings. Hawkeye reads positions where Phoenix keeps them, so this is right even when the Trader account's own copy is not; never decode the Trader account yourself. hot is true when Phoenix's active trader index lists the trader, such as one with resting orders. margin is Hawkeye's view as phoenix-trader-cancel-orders leaves the trader, a hot trader's orders canceled: collateral, effectiveCollateral, maintenanceMargin, backstopMargin and highRiskMargin in quote lots as decimal strings, and liquidatable. refusal is why phoenix-trader-cancel-orders or phoenix-trader-collateral would refuse the trader, or null. phoenix-trader-collateral takes the effective collateral wanted in USDC, a quote lot being a millionth of a USDC. Given moves, marginAfterMoves is the same view once those markets move to targetTicks and uncross the way phoenix-market-move and phoenix-market-uncross play them, for a trader that should cross into liquidation at a later slot."
+    )]
+    async fn list_phoenix_trader_positions(
+        &self,
+        Parameters(params): Parameters<ListPhoenixTraderPositionsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match self
+            .list_phoenix_trader_positions_at(
+                &format!(
+                    "http://127.0.0.1:{}",
+                    params.surfnet_port.unwrap_or(DEFAULT_RPC_PORT)
+                ),
+                &params.trader,
+                &params.moves,
+            )
+            .await
+        {
+            Ok(payload) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                payload.to_string(),
+            )])),
+            Err(error) => Ok(scenario_tool_error(error)),
+        }
+    }
+
+    #[tool(
+        description = "Lists all override templates as a light index: {id, name, description, protocol, accountType, tags, hasLlmContext}. Call this first to pick a templateId, then get_override_template for that one template's full detail (properties, address, llmContext). Constants are resolved with search_constant_options; dynamic_ref properties with the tool named in their source."
     )]
     async fn get_override_templates(&self) -> Result<CallToolResult, McpError> {
         let registry = self.template_registry.read().map_err(|_| {
@@ -1043,11 +1287,11 @@ impl Surfpool {
             .collect();
 
         let json_str = serde_json::to_string(&templates).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json_str)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 
     #[tool(
-        description = "Fetches one template's full detail (properties, address, constants summarized as {label, description, optionsCount}, and llmContext). Call after get_override_templates with the id you picked, before create_scenario. Resolve an actual constant option value with search_constant_options."
+        description = "Fetches one template's full detail (properties, address, rawLayout write-path flag, constants summarized as {label, description, optionsCount}, and llmContext). Call after get_override_templates with the id you picked, before create_scenario. Resolve an actual constant option value with search_constant_options, and a dynamic_ref value with the tool named in its source."
     )]
     async fn get_override_template(
         &self,
@@ -1065,14 +1309,14 @@ impl Surfpool {
         let all_templates = registry.all();
         let Some(template) = all_templates.iter().find(|t| t.id == params.template_id) else {
             let valid_ids: Vec<&String> = all_templates.iter().map(|t| &t.id).collect();
-            return Ok(CallToolResult::error(vec![Content::text(format!(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Unknown templateId {:?}. Valid IDs are: {:?}",
                 params.template_id, valid_ids
             ))]));
         };
 
         let json_str = serde_json::to_string(&compact_template_json(template)).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json_str)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 
     #[tool(
@@ -1094,7 +1338,7 @@ impl Surfpool {
         let all_templates = registry.all();
         let Some(template) = all_templates.iter().find(|t| t.id == params.template_id) else {
             let valid_ids: Vec<&String> = all_templates.iter().map(|t| &t.id).collect();
-            return Ok(CallToolResult::error(vec![Content::text(format!(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Unknown templateId {:?}. Valid IDs are: {:?}",
                 params.template_id, valid_ids
             ))]));
@@ -1103,7 +1347,7 @@ impl Surfpool {
         if let Some(ref wanted) = params.constant {
             if !template.constants.contains_key(wanted) {
                 let available: Vec<&String> = template.constants.keys().collect();
-                return Ok(CallToolResult::error(vec![Content::text(format!(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "Template {:?} has no constant {:?}. Available constants: {:?}",
                     params.template_id, wanted, available
                 ))]));
@@ -1156,7 +1400,7 @@ impl Surfpool {
             "truncated": total_matches > results.len(),
         });
         let json_str = serde_json::to_string(&response).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json_str)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 
     #[tool(
@@ -1179,72 +1423,56 @@ impl Surfpool {
         };
 
         let json_str = serde_json::to_string(&response).unwrap_or_default();
-        Ok(CallToolResult::success(vec![Content::text(json_str)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for Surfpool {
     /// Return information about the server, including its capabilities and description.
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            protocol_version: ProtocolVersion::V_2024_11_05,
-            capabilities: ServerCapabilities::builder()
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
                 .build(),
-            server_info: Implementation::from_build_env(),
-            instructions: Some(
-                "Surfpool MCP server, your personal surfnet manager to start surfing on Solana!"
-                    .to_string(),
-            ),
-        }
+        )
+        .with_protocol_version(ProtocolVersion::V_2024_11_05)
+        .with_instructions(
+            "Surfpool MCP server, your personal surfnet manager to start surfing on Solana!",
+        )
+    }
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2024_11_05))
     }
     async fn list_resources(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult {
-            resources: vec![
-                RawResource {
-                    uri: "str:///rpc_endpoints".to_string(),
-                    name: "List of available RPC endpoints".to_string(),
-                    title: Some("RPC Endpoints".to_string()),
-                    description: Some("A json file containing all the RPC methods and the parameters available for being able to handle any RPC call with the tool call_surfnet_rpc".to_string()),
-                    mime_type: Some("application/json".to_string()),
-                    size: None,
-                    icons: None,
-                }.no_annotation(),
-                RawResource {
-                    uri: "str:///override_templates".to_string(),
-                    name: "List of override templates".to_string(),
-                    title: Some("Override Templates".to_string()),
-                    description: Some("A json file containing all the override templates available for scenario registration with account overrides".to_string()),
-                    mime_type: Some("application/json".to_string()),
-                    size: None,
-                    icons: None,
-                }.no_annotation()
-            ],
-            next_cursor: None,
-        })
+        Ok(ListResourcesResult::with_all_items(vec![
+            Resource::new("str:///rpc_endpoints", "List of available RPC endpoints")
+                .with_title("RPC Endpoints")
+                .with_description("A json file containing all the RPC methods and the parameters available for being able to handle any RPC call with the tool call_surfnet_rpc")
+                .with_mime_type("application/json"),
+            Resource::new("str:///override_templates", "List of override templates")
+                .with_title("Override Templates")
+                .with_description("A json file containing all the override templates available for scenario registration with account overrides")
+                .with_mime_type("application/json"),
+        ]))
     }
     async fn read_resource(
         &self,
-        ReadResourceRequestParam { uri }: ReadResourceRequestParam,
+        ReadResourceRequestParams { uri, .. }: ReadResourceRequestParams,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         match uri.as_str() {
             "str:///rpc_endpoints" => {
                 let rpc_endpoints = include_str!("../../../types/src/rpc_endpoints.json");
-                Ok(ReadResourceResult {
-                    contents: vec![ResourceContents::TextResourceContents {
-                        uri,
-                        mime_type: Some("application/json".to_string()),
-                        text: rpc_endpoints.to_string(),
-                        meta: None,
-                    }],
-                })
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(rpc_endpoints, uri).with_mime_type("application/json"),
+                ])
+                .into())
             }
             "str:///override_templates" => {
                 let registry = self.template_registry.read().map_err(|_| {
@@ -1271,14 +1499,10 @@ impl ServerHandler for Surfpool {
                     }
                 })?;
 
-                Ok(ReadResourceResult {
-                    contents: vec![ResourceContents::TextResourceContents {
-                        uri,
-                        mime_type: Some("application/json".to_string()),
-                        text: templates_json,
-                        meta: None,
-                    }],
-                })
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(templates_json, uri).with_mime_type("application/json"),
+                ])
+                .into())
             }
             _ => {
                 use std::borrow::Cow;
@@ -1292,13 +1516,66 @@ impl ServerHandler for Surfpool {
             }
         }
     }
-    async fn initialize(
-        &self,
-        _request: InitializeRequestParam,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<InitializeResult, McpError> {
-        Ok(self.get_info())
-    }
+}
+
+fn trader_positions_json(trader: &Pubkey, held: &TraderPositions) -> serde_json::Value {
+    let margin = |view: &MarginView| {
+        serde_json::json!({
+            "collateral": view.collateral_quote_lots.to_string(),
+            "effectiveCollateral": view.effective_collateral_quote_lots.to_string(),
+            "maintenanceMargin": view.maintenance_margin_quote_lots.to_string(),
+            "backstopMargin": view.backstop_margin_quote_lots.to_string(),
+            "highRiskMargin": view.high_risk_margin_quote_lots.to_string(),
+            "liquidatable": view.is_liquidatable != 0,
+        })
+    };
+    serde_json::json!({
+        "trader": trader.to_string(),
+        "positions": held
+            .positions
+            .iter()
+            .map(|position| {
+                serde_json::json!({
+                    "symbol": position.symbol,
+                    "orderbook": position.orderbook.to_string(),
+                    "side": if position.base_lots > 0 { "long" } else { "short" },
+                    "baseLots": position.base_lots.unsigned_abs().to_string(),
+                    "maintenanceMarginQuoteLots": position.maintenance_margin_quote_lots.to_string(),
+                })
+            })
+            .collect::<Vec<_>>(),
+        "hot": held.hot,
+        "margin": margin(&held.margin),
+        "marginAfterMoves": held.margin_after_moves.as_ref().map(margin),
+        "refusal": held.refusal,
+    })
+}
+
+fn unlisted_phoenix_symbols(
+    listing: &serde_json::Value,
+    symbols: &[(String, String)],
+) -> Vec<String> {
+    let listed: Vec<&str> = listing["symbols"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|symbol| symbol.as_str())
+        .collect();
+    symbols
+        .iter()
+        .filter(|(_, symbol)| !listed.contains(&symbol.as_str()))
+        .map(|(owner, symbol)| {
+            let hint = listed
+                .iter()
+                .find(|listed| listed.eq_ignore_ascii_case(symbol))
+                .map(|listed| format!(" Did you mean '{listed}'?"))
+                .unwrap_or_default();
+            format!(
+                "{owner}: '{symbol}' is not a listed Phoenix market (symbols are \
+                 case-sensitive).{hint} Resolve it with the `list_phoenix_markets` tool."
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1347,6 +1624,30 @@ mod tests {
                 .expect("error")
                 .contains("Invalid token mint")
         );
+    }
+
+    /// A token account update that fails is reported, never dropped; with no success at all
+    /// there is no success list.
+    #[tokio::test]
+    async fn set_token_accounts_reports_the_updates_that_failed() {
+        let surfpool = Surfpool::new();
+        let result = surfpool
+            .set_token_accounts(Parameters(SetTokenAccountsParams {
+                // No surfnet listens here: every update fails.
+                surfnet_address: "http://127.0.0.1:1".to_string(),
+                token_params_with_owner: vec![CreateTokenAccountForOwnerParams {
+                    owner: None,
+                    params: vec![CreateTokenAccountParams {
+                        token_symbol: Some("USDC".to_string()),
+                        ..CreateTokenAccountParams::default()
+                    }],
+                }],
+            }))
+            .await
+            .expect("tool result");
+        let response = json_of(&result);
+        assert!(response["error"].is_string(), "{response}");
+        assert!(response["success"].is_null(), "{response}");
     }
 
     fn json_of(result: &CallToolResult) -> serde_json::Value {
@@ -1413,6 +1714,10 @@ mod tests {
             "detail carries properties"
         );
         assert!(pyth.get("address").is_some(), "detail carries the address");
+        assert_eq!(
+            pyth["rawLayout"], false,
+            "detail identifies the template's write path"
+        );
         assert!(
             pyth.get("llmContext").is_some(),
             "detail carries llmContext"
@@ -1527,6 +1832,18 @@ mod tests {
                 assert!(constant.get("optionsCount").is_some());
             }
         }
+    }
+
+    #[test]
+    fn compact_template_json_exports_the_raw_layout_flag() {
+        let registry = TemplateRegistry::new();
+        let mut template = registry
+            .get("pyth-price-feed-v2")
+            .expect("template exists")
+            .clone();
+        template.raw_layout = true;
+
+        assert_eq!(compact_template_json(&template)["rawLayout"], true);
     }
 
     #[test]
@@ -1670,6 +1987,167 @@ mod tests {
                 "{mint} must not be offered for a bonding curve"
             );
         }
+    }
+
+    #[test]
+    fn unlisted_phoenix_symbols_names_each_miss_and_the_listed_spelling() {
+        let listing = serde_json::json!({ "symbols": ["SOL", "BNB", "kBONK"] });
+        let pairs = |symbols: &[&str]| -> Vec<(String, String)> {
+            symbols
+                .iter()
+                .map(|symbol| ("Override 'o'".to_string(), symbol.to_string()))
+                .collect()
+        };
+
+        assert!(unlisted_phoenix_symbols(&listing, &pairs(&["SOL", "kBONK"])).is_empty());
+
+        let errors = unlisted_phoenix_symbols(&listing, &pairs(&["sol", "SOL-PERP", "BONK"]));
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].contains("'sol'") && errors[0].contains("Did you mean 'SOL'?"));
+        assert!(errors[1].contains("'SOL-PERP'") && !errors[1].contains("Did you mean"));
+        assert!(errors[2].contains("'BONK'") && errors[2].contains("list_phoenix_markets"));
+    }
+
+    #[test]
+    fn trader_positions_keep_the_contract_studio_reads() {
+        use surfpool_core::scenarios::protocols::phoenix_eternal::v1::trader::TraderPosition;
+
+        let trader = Pubkey::new_unique();
+        let orderbook = Pubkey::new_unique();
+        let position = |symbol: &str, base_lots| TraderPosition {
+            symbol: symbol.to_string(),
+            orderbook,
+            base_lots,
+            maintenance_margin_quote_lots: 12_345_678_901,
+        };
+        let mut view = MarginView::default();
+        view.collateral_quote_lots = -5_030_916_850;
+        view.effective_collateral_quote_lots = 41_872_811;
+        view.maintenance_margin_quote_lots = 11_473_811;
+        view.backstop_margin_quote_lots = 4_589_524;
+        view.high_risk_margin_quote_lots = 2_294_761;
+        view.is_liquidatable = 1;
+        let mut held = TraderPositions {
+            positions: vec![position("ETH", 250), position("SOL", -1_000)],
+            hot: true,
+            margin: view,
+            margin_after_moves: None,
+            refusal: None,
+        };
+        let payload = trader_positions_json(&trader, &held);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "trader": trader.to_string(),
+                "positions": [
+                    {
+                        "symbol": "ETH",
+                        "orderbook": orderbook.to_string(),
+                        "side": "long",
+                        "baseLots": "250",
+                        "maintenanceMarginQuoteLots": "12345678901",
+                    },
+                    {
+                        "symbol": "SOL",
+                        "orderbook": orderbook.to_string(),
+                        "side": "short",
+                        "baseLots": "1000",
+                        "maintenanceMarginQuoteLots": "12345678901",
+                    },
+                ],
+                "hot": true,
+                "margin": {
+                    "collateral": "-5030916850",
+                    "effectiveCollateral": "41872811",
+                    "maintenanceMargin": "11473811",
+                    "backstopMargin": "4589524",
+                    "highRiskMargin": "2294761",
+                    "liquidatable": true,
+                },
+                "marginAfterMoves": null,
+                "refusal": null,
+            })
+        );
+        held.margin_after_moves = Some(view);
+        let payload = trader_positions_json(&trader, &held);
+        assert_eq!(payload["marginAfterMoves"], payload["margin"]);
+        let params: ListPhoenixTraderPositionsParams = serde_json::from_value(serde_json::json!({
+            "trader": trader.to_string(),
+            "moves": [{ "symbol": "SOL", "targetTicks": "10446" }, { "symbol": "BTC", "targetTicks": 78545 }],
+        }))
+        .unwrap();
+        assert_eq!(params.moves[0].target_ticks, "10446");
+        assert_eq!(params.moves[1].target_ticks, 78545);
+    }
+
+    #[tokio::test]
+    async fn trader_positions_accept_surrounding_address_whitespace() {
+        let surfpool = Surfpool::new();
+        let trader = Pubkey::new_unique().to_string();
+        let rpc_url = "not-a-url";
+        let expected = surfpool
+            .list_phoenix_trader_positions_at(rpc_url, &trader, &[])
+            .await
+            .unwrap_err();
+        assert!(!expected.contains("is not a valid Phoenix Trader account address"));
+
+        for input in [format!(" {trader} "), format!("\t{trader}\r\n")] {
+            let error = surfpool
+                .list_phoenix_trader_positions_at(rpc_url, &input, &[])
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn trader_positions_refuse_an_invalid_address_before_any_call() {
+        let result = Surfpool::new()
+            .list_phoenix_trader_positions(Parameters(ListPhoenixTraderPositionsParams {
+                trader: "not-an-address".to_string(),
+                surfnet_port: None,
+                moves: Vec::new(),
+            }))
+            .await
+            .unwrap();
+        let payload = json_of(&result);
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("'not-an-address' is not a valid")),
+            "{payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_scenario_rejects_a_missing_dynamic_ref_value() {
+        let surfpool = Surfpool::new();
+        let template = TemplateRegistry::new()
+            .get("phoenix-market-move")
+            .expect("template")
+            .clone();
+        let mut scenario = surfpool_types::Scenario::new(
+            "no symbol".to_string(),
+            "a dynamic_ref without a value must be rejected".to_string(),
+        );
+        scenario.add_override(
+            surfpool_types::OverrideInstance::new(template.id.clone(), 0, template.address)
+                .with_values(HashMap::from([(
+                    "target_ticks".to_string(),
+                    serde_json::json!("1"),
+                )])),
+        );
+        let result = surfpool
+            .create_scenario(Parameters(scenario))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().expect("text").text;
+        assert!(
+            text.contains("Missing required value")
+                && text.contains("symbol")
+                && text.contains("list_phoenix_markets"),
+            "the missing symbol and the tool that resolves it must be named, got: {text}"
+        );
     }
 
     #[tokio::test]

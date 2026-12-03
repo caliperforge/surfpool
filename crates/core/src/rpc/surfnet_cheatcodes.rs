@@ -13,7 +13,6 @@ use solana_epoch_info::EpochInfo;
 use solana_program_option::COption;
 use solana_rpc_client_api::response::Response as RpcResponse;
 use solana_system_interface::program as system_program;
-use solana_transaction::versioned::VersionedTransaction;
 use spl_associated_token_account_interface::address::get_associated_token_address_with_program_id;
 use surfpool_types::{
     AccountSnapshot, CheatcodeControlConfig, CheatcodeFilter, ClockCommand, ExportSnapshotConfig,
@@ -32,10 +31,11 @@ use crate::{
     error::SurfpoolError,
     rpc::{
         State,
-        utils::{decode_and_deserialize, verify_pubkey, verify_pubkeys},
+        utils::{decode_transaction, into_versioned_transaction, verify_pubkey, verify_pubkeys},
     },
     surfnet::{
-        AccountSource, GetAccountResult, locker::SvmAccessContext, svm::AccountUpdatePolicy,
+        AccountSource, GetAccountResult, locker::SvmAccessContext,
+        surfnet_lite_svm::reject_managed_sysvar, svm::AccountUpdatePolicy,
     },
     types::{
         MintAccount, TimeTravelConfig, TokenAccount, build_confidential_mint_data,
@@ -223,6 +223,8 @@ pub trait SurfnetCheatcodes {
     ///
     /// This method allows developers to re-enable cheatcode methods that were previously disabled.
     /// Each cheatcode name must match a valid `surfnet_*` RPC method (e.g. `surfnet_setAccount`, `surfnet_timeTravel`).
+    /// Methods locked with `surfnet_disableCheatcode` and `{"lockout": true}`
+    /// (or at startup with `--lock-cheatcodes`) cannot be re-enabled; `"all"` re-enables everything else.
     ///
     /// ## Parameters
     /// - `cheatcodes`: A list of cheatcode method names to enable, as strings (e.g. `["surfnet_setAccount", "surfnet_timeTravel"]`).
@@ -261,14 +263,24 @@ pub trait SurfnetCheatcodes {
         cheatcodes_filter: CheatcodeFilter,
     ) -> Result<RpcResponse<()>>;
 
-    /// Disables one or more Surfpool cheatcode RPC methods for the current session.
+    /// Disables Surfpool cheatcode RPC methods, optionally for good.
     ///
-    /// This method allows developers to turn off specific cheatcode methods so they are no longer callable.
-    /// Each cheatcode name must match a valid `surfnet_*` RPC method. When lockout is not enabled,
-    /// `surfnet_enableCheatcode` and `surfnet_disableCheatcode` cannot be disabled.
+    /// Each name must be a `surfnet_*` method; `"all"` disables every one of them.
+    ///
+    /// With `{"lockout": true}`, the disabled methods are **locked**: they stay disabled for the
+    /// life of the surfnet, and `surfnet_enableCheatcode` refuses to turn them back on, by name or
+    /// with `"all"`. `"all"` with lockout locks the whole surfnet: `surfnet_enableCheatcode`, this
+    /// method, `requestAirdrop`, the `snapshotSubscribe` WebSocket import, and the admin methods that stop it or load plugins (`exit`,
+    /// `loadPlugin`, `reloadPlugin`, `unloadPlugin`), so it behaves like a plain validator RPC
+    /// from then on. Stop a locked surfnet through its process, not `surfpool stop`.
+    /// Without lockout, `surfnet_enableCheatcode` and `surfnet_disableCheatcode` cannot be disabled.
+    ///
+    /// To lock cheatcodes before any client connects, start the surfnet with
+    /// `surfpool start --lock-cheatcodes` or `SurfnetBuilder::lock_cheatcodes`.
     ///
     /// ## Parameters
-    /// - `cheatcodes`: A list of cheatcode method names to disable, as strings (e.g. `["surfnet_setAccount"]`).
+    /// - `cheatcodes`: `"all"`, or a list of method names (e.g. `["surfnet_setAccount"]`).
+    /// - `config` (optional): `{"lockout": true}` to lock the methods.
     ///
     /// ## Returns
     /// A `RpcResponse<()>` indicating whether the disable operation was successful.
@@ -279,7 +291,7 @@ pub trait SurfnetCheatcodes {
     ///   "jsonrpc": "2.0",
     ///   "id": 1,
     ///   "method": "surfnet_disableCheatcode",
-    ///   "params": [["surfnet_setAccount", "surfnet_timeTravel"]]
+    ///   "params": ["all", { "lockout": true }]
     /// }
     /// ```
     ///
@@ -292,11 +304,8 @@ pub trait SurfnetCheatcodes {
     /// }
     /// ```
     ///
-    /// # Notes
-    /// Call `surfnet_lockout` first if you need to disable `surfnet_enableCheatcode` or `surfnet_disableCheatcode`.
-    ///
     /// # See Also
-    /// - `surfnet_enableCheatcode`, `surfnet_disableAllCheatcodes`, `surfnet_lockout`
+    /// - `surfnet_enableCheatcode`
     #[rpc(meta, name = "surfnet_disableCheatcode")]
     fn disable_cheatcode(
         &self,
@@ -830,6 +839,9 @@ pub trait SurfnetCheatcodes {
     ///     **milliseconds** (like JavaScript `Date.now()`). Note that the `Clock` sysvar
     ///     programs read is in seconds, so a value taken from it must be multiplied by 1000.
     ///   - `absoluteSlot(u64)`: Moves to the specified absolute slot.
+    ///   - `absoluteSlotAt { slot, timestamp }`: Moves to the specified absolute slot at the
+    ///     specified UNIX timestamp in **milliseconds**, instead of the time the slot time
+    ///     extrapolates (e.g. to stand in for mainnet at its current slot and time).
     ///   - `absoluteEpoch(u64)`: Advances time to the specified epoch (each epoch = 432,000 slots).
     ///
     /// ## Returns
@@ -1503,10 +1515,13 @@ pub trait SurfnetCheatcodes {
     ///     - `fetchBeforeUse`: If true, fetch fresh account data just before transaction execution (useful for price feeds, oracle updates, and dynamic balances)
     ///     - `account`: Account address (either `{ "pubkey": "..." }` or `{ "pda": { "programId": "...", "seeds": [...] } }`)
     ///   - `tags`: Array of tags for categorization
-    /// - `slot` (optional): The base slot from which relative slot offsets are calculated. If omitted, uses the current slot.
+    /// - `slot` (optional): The base slot from which relative slot offsets are calculated. If omitted, the next slot the surfnet produces. A base slot that is already produced is rejected with InvalidParams.
     ///
     /// ## Returns
     /// A `RpcResponse<()>` indicating whether the Scenario registration was successful.
+    ///
+    /// Overrides are applied when the surfnet produces their slot; nothing is applied during this call.
+    /// `surfnet_timeTravel` produces only the next slot before it jumps, so overrides scheduled in the slots it skips are never applied; step one slot at a time.
     ///
     /// ## Example Request (with slot)
     /// ```json
@@ -1539,7 +1554,7 @@ pub trait SurfnetCheatcodes {
     ///       ],
     ///       "tags": ["defi", "price-feed"]
     ///     },
-    ///     355684457
+    ///     355684458
     ///   ]
     /// }
     /// ```
@@ -1597,6 +1612,14 @@ pub trait SurfnetCheatcodes {
     ) -> BoxFuture<Result<RpcResponse<()>>>;
 }
 
+#[allow(clippy::disallowed_methods)] // cheatcodes accept no minContextSlot; each picks its own slot
+fn cheatcode_response<T>(slot: Slot, value: T) -> RpcResponse<T> {
+    RpcResponse {
+        context: RpcResponseContext::new(slot),
+        value,
+    }
+}
+
 #[derive(Clone)]
 pub struct SurfnetCheatcodesRpc {
     pub registered_methods: Arc<RwLock<Vec<String>>>,
@@ -1628,6 +1651,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             Ok(res) => res,
             Err(e) => return e.into(),
         };
+        // apply_account_update only reports insertion failures as events, so reject here.
+        if let Err(e) = reject_managed_sysvar(&pubkey) {
+            return e.into();
+        }
         let account_update_opt = match update.to_account_ext() {
             Err(e) => return Box::pin(future::err(e)),
             Ok(res) => res,
@@ -1677,10 +1704,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
 
             svm_locker.apply_account_update(account_to_set, AccountUpdatePolicy::Authoritative)?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(latest_absolute_slot),
-                value: (),
-            })
+            Ok(cheatcode_response(latest_absolute_slot, ()))
         })
     }
 
@@ -1740,20 +1764,26 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
                             .into());
                         }
                     }
-                    // Apply all after validation passes
-                    for cheatcode in cheatcodes {
-                        if let Err(e) = cheatcode_ctx.disable_cheatcode(&cheatcode) {
-                            return Err(SurfpoolError::disable_cheatcode(e).into());
+                    // Apply all after validation passes. With lockout, the
+                    // methods are locked: disabled for good, already-disabled
+                    // ones included.
+                    if lockout {
+                        cheatcode_ctx.lock_methods(&cheatcodes);
+                    } else {
+                        for cheatcode in cheatcodes {
+                            if let Err(e) = cheatcode_ctx.disable_cheatcode(&cheatcode) {
+                                return Err(SurfpoolError::disable_cheatcode(e).into());
+                            }
                         }
                     }
                 }
             }
         }
 
-        Ok(RpcResponse {
-            value: (),
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-        })
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
+            (),
+        ))
     }
 
     fn enable_cheatcode(
@@ -1778,8 +1808,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
                         .into());
                     }
 
-                    // we probably don't need to check whether lockout == true because surfnet_enableCheatcode won't be called if it's disabled
-                    cheatcode_ctx.filter = CheatcodeFilter::List(vec![]);
+                    // Locked methods stay disabled.
+                    if let Err(e) = cheatcode_ctx.enable_all() {
+                        return Err(SurfpoolError::enable_cheatcode(e).into());
+                    }
                 }
                 CheatcodeFilter::List(cheatcodes) => {
                     for ref cheatcode in cheatcodes {
@@ -1799,10 +1831,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             }
         }
 
-        Ok(RpcResponse {
-            value: (),
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-        })
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
+            (),
+        ))
     }
 
     fn set_token_account(
@@ -1823,7 +1855,8 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             Err(e) => return e.into(),
         };
 
-        let is_native_mint = mint == spl_token_interface::native_mint::id();
+        let is_native_mint = mint == spl_token_interface::native_mint::id()
+            || mint == spl_token_2022_interface::native_mint::id();
         let token_amount = update.amount.unwrap_or(0);
 
         let token_program_id = match some_token_program_str {
@@ -1864,45 +1897,47 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             let mint_has_transfer_fee = confidential.is_some()
                 && !get_mint_result.is_none()
                 && mint_has_transfer_fee_config(get_mint_result.expected_data());
-            let minimum_rent = svm_locker.with_svm_reader(|svm_reader| {
-                svm_reader.inner.minimum_balance_for_rent_exemption(
-                    TokenAccount::get_packed_len_for_token_program_id(&token_program_id),
-                )
-            });
-
-            let (rent_exempt_reserve, initial_lamports) = if is_native_mint {
-                // For native mint, we need to allocate enough lamports to cover the wrapped SOL amount
-                (Some(minimum_rent), minimum_rent + token_amount) // 1 SOL wrapped
-            } else {
-                (None, minimum_rent)
-            };
-
             let SvmAccessContext {
                 slot,
                 inner: mut token_account,
                 ..
             } = svm_locker
-                .get_account(
-                    &remote_ctx,
-                    &associated_token_account,
-                    Some(Box::new(move |_| {
-                        let default =
-                            TokenAccount::new(&token_program_id, owner, mint, rent_exempt_reserve);
-                        let data = default.pack_into_vec();
-                        GetAccountResult::FoundAccount(
-                            associated_token_account,
-                            Account {
-                                lamports: initial_lamports,
-                                owner: token_program_id,
-                                executable: false,
-                                rent_epoch: 0,
-                                data,
-                            },
-                            AccountSource::Generated,
-                        )
-                    })),
-                )
+                .get_account(&remote_ctx, &associated_token_account, None)
                 .await?;
+
+            if token_account.is_none() {
+                let mut default = TokenAccount::new(&token_program_id, owner, mint, None);
+                let mint_data = (!get_mint_result.is_none())
+                    .then(|| get_mint_result.expected_data().as_slice());
+                let mut data = default.pack_associated_account(mint_data).map_err(|e| {
+                    Error::invalid_params(format!("Failed to initialize token account: {e}"))
+                })?;
+                let minimum_rent = svm_locker.with_svm_reader(|svm_reader| {
+                    svm_reader
+                        .inner
+                        .minimum_balance_for_rent_exemption(data.len())
+                });
+                let lamports = if is_native_mint {
+                    default = TokenAccount::new(&token_program_id, owner, mint, Some(minimum_rent));
+                    data = default.pack_into_preserving_extensions(&data)?;
+                    minimum_rent.checked_add(token_amount).ok_or_else(|| {
+                        Error::invalid_params("Native token balance overflows lamports")
+                    })?
+                } else {
+                    minimum_rent
+                };
+                token_account = GetAccountResult::FoundAccount(
+                    associated_token_account,
+                    Account {
+                        lamports,
+                        owner: token_program_id,
+                        executable: false,
+                        rent_epoch: 0,
+                        data,
+                    },
+                    AccountSource::Generated,
+                );
+            }
 
             let mut token_account_data = TokenAccount::unpack(token_account.expected_data())
                 .map_err(|e| {
@@ -1941,13 +1976,20 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
                 // Wrapped SOL backs the post-update amount with lamports on top
                 // of the rent floor for the account's actual size, extensions
                 // included.
-                let lamports = is_native_mint.then(|| {
-                    svm_locker.with_svm_reader(|svm_reader| {
-                        svm_reader
-                            .inner
-                            .minimum_balance_for_rent_exemption(data.len())
-                    }) + token_account_data.amount()
-                });
+                let lamports = is_native_mint
+                    .then(|| {
+                        svm_locker
+                            .with_svm_reader(|svm_reader| {
+                                svm_reader
+                                    .inner
+                                    .minimum_balance_for_rent_exemption(data.len())
+                            })
+                            .checked_add(token_account_data.amount())
+                            .ok_or_else(|| {
+                                Error::invalid_params("Native token balance overflows lamports")
+                            })
+                    })
+                    .transpose()?;
                 (data, lamports)
             };
 
@@ -1961,10 +2003,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             })?;
             svm_locker.apply_account_update(token_account, AccountUpdatePolicy::Authoritative)?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: (),
-            })
+            Ok(cheatcode_response(slot, ()))
         })
     }
 
@@ -2127,10 +2166,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
                 .clone_program_account(&remote_ctx, &source_program_id, &destination_program_id)
                 .await?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: (),
-            })
+            Ok(cheatcode_response(slot, ()))
         })
     }
 
@@ -2142,10 +2178,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
         config: Option<RpcProfileResultConfig>,
     ) -> BoxFuture<Result<RpcResponse<UiKeyedProfileResult>>> {
         Box::pin(async move {
-            let (_, transaction) = decode_and_deserialize::<VersionedTransaction>(
+            let transaction = into_versioned_transaction(decode_transaction(
                 transaction_data_b64,
                 solana_transaction_status::TransactionBinaryEncoding::Base64,
-            )?;
+            )?);
 
             let SurfnetRpcContext {
                 svm_locker,
@@ -2165,10 +2201,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
                 .get_profile_result(key, &config)?
                 .ok_or(SurfpoolError::expected_profile_not_found(&key))?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: ui_result,
-            })
+            Ok(cheatcode_response(slot, ui_result))
         })
     }
 
@@ -2182,10 +2215,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
         let svm_locker = meta.get_svm_locker()?;
         let profiles = svm_locker.get_profile_results_by_tag(tag, &config)?;
         let slot = svm_locker.get_latest_absolute_slot();
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(slot),
-            value: profiles,
-        })
+        Ok(cheatcode_response(slot, profiles))
     }
 
     fn set_supply(
@@ -2227,10 +2257,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
                 svm_writer.get_latest_absolute_slot()
             });
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(latest_absolute_slot),
-                value: (),
-            })
+            Ok(cheatcode_response(latest_absolute_slot, ()))
         })
     }
 
@@ -2265,10 +2292,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
                 .set_program_authority(&remote_ctx, program_id, new_authority)
                 .await?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: (),
-            })
+            Ok(cheatcode_response(slot, ()))
         })
     }
 
@@ -2285,10 +2309,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             .as_ref()
             .map(|pr| pr.slot)
             .unwrap_or_else(|| svm_locker.get_latest_absolute_slot());
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(context_slot),
-            value: profile_result,
-        })
+        Ok(cheatcode_response(context_slot, profile_result))
     }
 
     fn register_idl(
@@ -2302,10 +2323,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             Err(e) => return Err(e.into()),
         };
         svm_locker.register_idl(idl, slot)?;
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-            value: (),
-        })
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
+            (),
+        ))
     }
 
     fn get_idl(
@@ -2324,10 +2345,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
         };
         let idl = svm_locker.get_idl(&program_id, slot);
         let slot = slot.unwrap_or_else(|| svm_locker.get_latest_absolute_slot());
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(slot),
-            value: idl,
-        })
+        Ok(cheatcode_response(slot, idl))
     }
 
     fn get_local_signatures(
@@ -2343,12 +2361,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
         let limit = limit.unwrap_or(50);
         let latest = svm_locker.get_latest_absolute_slot();
         if limit == 0 {
-            return Box::pin(async move {
-                Ok(RpcResponse {
-                    context: RpcResponseContext::new(latest),
-                    value: Vec::new(),
-                })
-            });
+            return Box::pin(async move { Ok(cheatcode_response(latest, Vec::new())) });
         }
 
         let mut items: Vec<(
@@ -2391,12 +2404,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             })
             .collect();
 
-        Box::pin(async move {
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(latest),
-                value,
-            })
-        })
+        Box::pin(async move { Ok(cheatcode_response(latest, value)) })
     }
 
     fn pause_clock(&self, meta: Self::Metadata) -> Result<EpochInfo> {
@@ -2458,10 +2466,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
         let config = config.unwrap_or_default();
         let include_owned_accounts = config.include_owned_accounts.unwrap_or_default();
         svm_locker.reset_account(pubkey, include_owned_accounts)?;
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-            value: (),
-        })
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
+            (),
+        ))
     }
 
     fn reset_network(&self, meta: Self::Metadata) -> BoxFuture<Result<RpcResponse<()>>> {
@@ -2478,10 +2486,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
 
         Box::pin(async move {
             svm_locker.reset_network(&remote_client).await?;
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-                value: (),
-            })
+            Ok(cheatcode_response(
+                svm_locker.get_latest_absolute_slot(),
+                (),
+            ))
         })
     }
 
@@ -2507,10 +2515,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             svm_locker
                 .insert_offline_account(pubkey, include_owned_accounts)
                 .await?;
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-                value: (),
-            })
+            Ok(cheatcode_response(
+                svm_locker.get_latest_absolute_slot(),
+                (),
+            ))
         })
     }
 
@@ -2525,10 +2533,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
         let config = config.unwrap_or_default();
         let include_owned_accounts = config.include_owned_accounts.unwrap_or_default();
         svm_locker.stream_account(pubkey, include_owned_accounts)?;
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-            value: (),
-        })
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
+            (),
+        ))
     }
 
     fn stream_accounts(
@@ -2542,10 +2550,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             let include_owned_accounts = entry.include_owned_accounts.unwrap_or_default();
             svm_locker.stream_account(pubkey, include_owned_accounts)?;
         }
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-            value: (),
-        })
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
+            (),
+        ))
     }
 
     fn get_streamed_accounts(
@@ -2563,10 +2571,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             GetStreamedAccountsResponse::from_iter(accounts)
         });
 
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
             value,
-        })
+        ))
     }
 
     fn get_surfnet_info(
@@ -2588,10 +2596,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
         let value =
             GetSurfnetInfoResponse::with_startup(runbook_executions, startup_status, started_at);
 
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
             value,
-        })
+        ))
     }
 
     fn get_confidential_balance(
@@ -2639,10 +2647,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
             let balance = decrypt_confidential_balances(&account.data, &keys)
                 .map_err(Error::invalid_params)?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: balance,
-            })
+            Ok(cheatcode_response(slot, balance))
         })
     }
 
@@ -2653,10 +2658,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
     ) -> Result<RpcResponse<DeriveConfidentialKeysResponse>> {
         let svm_locker = meta.get_svm_locker()?;
         let keys = derive_confidential_keys(&signature).map_err(Error::invalid_params)?;
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-            value: keys,
-        })
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
+            keys,
+        ))
     }
 
     fn write_program(
@@ -2715,10 +2720,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
                 .write_program(program_id, authority, offset, &data, &remote_ctx)
                 .await?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: (),
-            })
+            Ok(cheatcode_response(slot, ()))
         })
     }
 
@@ -2730,10 +2732,10 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
         let config = config.unwrap_or_default();
         let svm_locker = meta.get_svm_locker()?;
         let snapshot = svm_locker.export_snapshot(config)?;
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-            value: snapshot,
-        })
+        Ok(cheatcode_response(
+            svm_locker.get_latest_absolute_slot(),
+            snapshot,
+        ))
     }
 
     fn register_scenario(
@@ -2742,42 +2744,19 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
         scenario: Scenario,
         slot: Option<Slot>,
     ) -> BoxFuture<Result<RpcResponse<()>>> {
-        let SurfnetRpcContext {
-            svm_locker,
-            remote_ctx,
-        } = match meta.get_rpc_context(CommitmentConfig::confirmed()) {
-            Ok(res) => res,
-            Err(e) => return e.into(),
-        };
+        let SurfnetRpcContext { svm_locker, .. } =
+            match meta.get_rpc_context(CommitmentConfig::confirmed()) {
+                Ok(res) => res,
+                Err(e) => return e.into(),
+            };
 
         Box::pin(async move {
-            // Get the base slot for registration (either provided or current)
-            let base_slot = slot.unwrap_or_else(|| svm_locker.get_latest_absolute_slot());
+            svm_locker.register_scenario(scenario, slot)?;
 
-            // Register the scenario with explicit base slot
-            svm_locker
-                .register_scenario(scenario, Some(base_slot))
-                .map_err(|e| jsonrpc_core::Error {
-                    code: jsonrpc_core::ErrorCode::InternalError,
-                    message: format!("Failed to register scenario: {}", e),
-                    data: None,
-                })?;
-
-            // Immediately materialize overrides for the BASE slot (not current slot)
-            // This ensures slot 0's override is applied right away
-            svm_locker
-                .materialize_overrides_for_slot(&remote_ctx, base_slot)
-                .await
-                .map_err(|e| jsonrpc_core::Error {
-                    code: jsonrpc_core::ErrorCode::InternalError,
-                    message: format!("Failed to materialize initial overrides: {}", e),
-                    data: None,
-                })?;
-
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-                value: (),
-            })
+            Ok(cheatcode_response(
+                svm_locker.get_latest_absolute_slot(),
+                (),
+            ))
         })
     }
 }
@@ -2789,6 +2768,7 @@ mod tests {
         UiAccountData, UiAccountEncoding, parse_account_data::ParsedAccount,
     };
     use solana_keypair::Keypair;
+    use solana_loader_v3_interface::state::UpgradeableLoaderState;
     use solana_program_pack::Pack;
     use solana_pubkey::Pubkey;
     use solana_signer::Signer;
@@ -2807,7 +2787,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        rpc::surfnet_cheatcodes::SurfnetCheatcodesRpc, tests::helpers::TestSetup,
+        rpc::surfnet_cheatcodes::SurfnetCheatcodesRpc,
+        tests::helpers::{
+            TestSetup, UNHEALTHY_OFFSET, UNSANITARY_TRANSACTION_ERROR, scheduled_override_fixture,
+            unsanitary_transactions,
+        },
         types::confidential_key_signature,
     };
 
@@ -2843,6 +2827,13 @@ mod tests {
             (
                 TimeTravelConfig::AbsoluteSlot(6),
                 serde_json::json!({ "absoluteSlot": 6 }),
+            ),
+            (
+                TimeTravelConfig::AbsoluteSlotAt {
+                    slot: 8,
+                    timestamp: 9,
+                },
+                serde_json::json!({ "absoluteSlotAt": { "slot": 8, "timestamp": 9 } }),
             ),
             (
                 TimeTravelConfig::AbsoluteTimestamp(7),
@@ -3201,7 +3192,7 @@ mod tests {
                     UiAccountChange::Update(before, after) => {
                         assert_eq!(
                             after.lamports,
-                            before.lamports - 2074080,
+                            before.lamports - 1_513_840,
                             "Payer account should be original balance minus rent"
                         );
                     }
@@ -3235,7 +3226,7 @@ mod tests {
                 match source_ata_change {
                     UiAccountChange::Create(new) => {
                         assert_eq!(
-                            new.lamports, 2074080,
+                            new.lamports, 1_513_840,
                             "Source ATA should have the correct lamports after creation"
                         );
                         assert_eq!(
@@ -3310,7 +3301,7 @@ mod tests {
                     UiAccountChange::Update(before, after) => {
                         assert_eq!(
                             after.lamports,
-                            before.lamports - 2074080,
+                            before.lamports - 1_513_840,
                             "Payer account should be original balance minus rent"
                         );
                     }
@@ -3344,7 +3335,7 @@ mod tests {
                 match destination_ata_change {
                     UiAccountChange::Create(new) => {
                         assert_eq!(
-                            new.lamports, 2074080,
+                            new.lamports, 1_513_840,
                             "Source ATA should have the correct lamports after creation"
                         );
                         assert_eq!(
@@ -5209,6 +5200,175 @@ mod tests {
         );
     }
 
+    fn invoke_program(
+        client: &TestSetup<SurfnetCheatcodesRpc>,
+        program_id: &Pubkey,
+    ) -> std::result::Result<(), String> {
+        let payer = Keypair::new();
+        client
+            .context
+            .svm_locker
+            .airdrop(&payer.pubkey(), 1_000_000_000)
+            .unwrap()
+            .unwrap();
+        let recent_blockhash = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm_reader| svm_reader.latest_blockhash());
+        let invoke_ix = solana_instruction::Instruction {
+            program_id: *program_id,
+            accounts: vec![],
+            data: vec![],
+        };
+        let message = solana_message::Message::new_with_blockhash(
+            &[invoke_ix],
+            Some(&payer.pubkey()),
+            &recent_blockhash,
+        );
+        let tx = VersionedTransaction::try_new(
+            solana_message::VersionedMessage::Legacy(message),
+            &[&payer],
+        )
+        .unwrap();
+        client
+            .context
+            .svm_locker
+            .simulate_transaction(tx, false)
+            .map(|_| ())
+            .map_err(|e| format!("{:?}", e.err))
+    }
+
+    fn programdata_account(
+        client: &TestSetup<SurfnetCheatcodesRpc>,
+        program_id: &Pubkey,
+    ) -> Account {
+        let programdata_address = solana_loader_v3_interface::get_program_data_address(program_id);
+        client
+            .context
+            .svm_locker
+            .get_account_local(&programdata_address)
+            .inner
+            .map_account()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_set_program_authority_keeps_elf_at_programdata_offset() {
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let program_id = Keypair::new().pubkey();
+        let elf = crate::surfnet::noop_program::NOOP_PROGRAM_ELF;
+        let metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
+        let initial_authority = Pubkey::new_unique();
+
+        client
+            .rpc
+            .write_program(
+                Some(client.context.clone()),
+                program_id.to_string(),
+                hex::encode(elf),
+                0,
+                Some(initial_authority.to_string()),
+            )
+            .await
+            .unwrap();
+        invoke_program(&client, &program_id).unwrap();
+
+        for new_authority in [None, Some(Pubkey::new_unique())] {
+            client
+                .rpc
+                .set_program_authority(
+                    Some(client.context.clone()),
+                    program_id.to_string(),
+                    new_authority.map(|a| a.to_string()),
+                )
+                .await
+                .unwrap();
+
+            invoke_program(&client, &program_id).unwrap_or_else(|e| {
+                panic!("program not executable after authority {new_authority:?}: {e}")
+            });
+            let programdata = programdata_account(&client, &program_id);
+            assert!(matches!(
+                bincode::deserialize(&programdata.data).unwrap(),
+                UpgradeableLoaderState::ProgramData { upgrade_authority_address, .. }
+                    if upgrade_authority_address == new_authority
+            ));
+            assert_eq!(programdata.data.len(), metadata_size + elf.len());
+            assert_eq!(&programdata.data[metadata_size..], elf);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_write_program_without_authority_on_immutable_program() {
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let program_id = Keypair::new().pubkey();
+        let elf = crate::surfnet::noop_program::NOOP_PROGRAM_ELF;
+        let metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
+        let programdata_address = solana_loader_v3_interface::get_program_data_address(&program_id);
+
+        // An immutable program as cloned from mainnet: authority None, ELF at byte 45.
+        let mut programdata = vec![0u8; metadata_size + elf.len()];
+        bincode::serialize_into(
+            &mut programdata[..metadata_size],
+            &UpgradeableLoaderState::ProgramData {
+                slot: 0,
+                upgrade_authority_address: None,
+            },
+        )
+        .unwrap();
+        programdata[metadata_size..].copy_from_slice(elf);
+        let upgradeable = solana_sdk_ids::bpf_loader_upgradeable::id();
+        set_account(
+            &client,
+            &programdata_address,
+            &Account {
+                lamports: 1_000_000_000,
+                data: programdata,
+                owner: upgradeable,
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+        set_account(
+            &client,
+            &program_id,
+            &Account {
+                lamports: 1_000_000_000,
+                data: bincode::serialize(&UpgradeableLoaderState::Program {
+                    programdata_address,
+                })
+                .unwrap(),
+                owner: upgradeable,
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
+        invoke_program(&client, &program_id).unwrap();
+
+        client
+            .rpc
+            .write_program(
+                Some(client.context.clone()),
+                program_id.to_string(),
+                hex::encode(elf),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let programdata = programdata_account(&client, &program_id);
+        assert!(matches!(
+            bincode::deserialize::<UpgradeableLoaderState>(&programdata.data).unwrap(),
+            UpgradeableLoaderState::ProgramData {
+                upgrade_authority_address: None,
+                ..
+            }
+        ));
+        assert_eq!(&programdata.data[metadata_size..], elf);
+        invoke_program(&client, &program_id).unwrap();
+    }
+
     #[test]
     fn test_stream_accounts_registers_multiple() {
         let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
@@ -5286,6 +5446,46 @@ mod tests {
             0,
             "Should have no streamed accounts after empty call"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_set_account_rejects_clock_sysvar() {
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let clock = || {
+            client
+                .context
+                .svm_locker
+                .with_svm_reader(|svm| svm.inner.get_sysvar::<solana_clock::Clock>())
+        };
+        let before = clock();
+        let forged = solana_clock::Clock {
+            slot: before.slot + 1_000,
+            ..before.clone()
+        };
+
+        let err = client
+            .rpc
+            .set_account(
+                Some(client.context.clone()),
+                solana_sdk_ids::sysvar::clock::ID.to_string(),
+                AccountUpdate {
+                    data: Some(hex::encode(bincode::serialize(&forged).unwrap()).into_bytes()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("setting the Clock must be rejected");
+
+        assert_eq!(err.code, jsonrpc_core::ErrorCode::InvalidParams);
+        assert_eq!(err.message, "Invalid params");
+        assert_eq!(
+            err.data,
+            Some(serde_json::json!(format!(
+                "Failed to set account {}: the Clock sysvar is maintained by surfpool; use surfnet_timeTravel instead",
+                solana_sdk_ids::sysvar::clock::ID
+            )))
+        );
+        assert_eq!(clock(), before);
     }
 
     #[test]
@@ -5507,6 +5707,418 @@ mod tests {
         assert_eq!(state.base.amount, 42);
         assert_eq!(state.base.is_native, COption::Some(extended_rent));
         assert!(state.get_extension::<ImmutableOwner>().is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_set_token_2022_native_mint_amount_is_backed_by_lamports() {
+        use spl_token_2022_interface::{
+            extension::StateWithExtensions,
+            instruction::close_account,
+            state::{Account as Token2022Account, Mint as Token2022Mint},
+        };
+
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let owner = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let mint = spl_token_2022_interface::native_mint::id();
+        let token_program = spl_token_2022_interface::id();
+        let wrapped = 1_000_000_000;
+
+        let mut mint_data = vec![0; Token2022Mint::LEN];
+        Token2022Mint {
+            decimals: spl_token_2022_interface::native_mint::DECIMALS,
+            is_initialized: true,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut mint_data);
+        let mint_rent = client.context.svm_locker.with_svm_reader(|svm| {
+            svm.inner
+                .minimum_balance_for_rent_exemption(mint_data.len())
+        });
+        set_account(
+            &client,
+            &mint,
+            &Account {
+                lamports: mint_rent,
+                data: mint_data,
+                owner: token_program,
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+        client
+            .context
+            .svm_locker
+            .airdrop(&owner.pubkey(), 1_000_000_000)
+            .unwrap()
+            .unwrap();
+
+        client
+            .rpc
+            .set_token_account(
+                Some(client.context.clone()),
+                owner.pubkey().to_string(),
+                mint.to_string(),
+                TokenAccountUpdate {
+                    amount: Some(wrapped),
+                    ..Default::default()
+                },
+                Some(token_program.to_string()),
+            )
+            .await
+            .unwrap();
+
+        let ata =
+            get_associated_token_address_with_program_id(&owner.pubkey(), &mint, &token_program);
+        let account = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&ata).unwrap().unwrap());
+        let state = StateWithExtensions::<Token2022Account>::unpack(&account.data).unwrap();
+        let rent = client.context.svm_locker.with_svm_reader(|svm| {
+            svm.inner
+                .minimum_balance_for_rent_exemption(account.data.len())
+        });
+        assert_eq!(state.base.amount, wrapped);
+        assert_eq!(state.base.is_native, COption::Some(rent));
+        assert_eq!(account.lamports, rent + wrapped);
+
+        let instruction = close_account(
+            &token_program,
+            &ata,
+            &recipient,
+            &owner.pubkey(),
+            &[&owner.pubkey()],
+        )
+        .unwrap();
+        let blockhash = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+        let transaction = Transaction::new_signed_with_payer(
+            &[instruction],
+            Some(&owner.pubkey()),
+            &[&owner],
+            blockhash,
+        );
+        let close_result = client
+            .context
+            .svm_locker
+            .with_svm_writer(|svm| svm.send_transaction(transaction.into(), false, false));
+        assert!(
+            close_result.is_ok(),
+            "a funded Token-2022 wrapped SOL ATA should unwrap: {close_result:?}"
+        );
+        let received = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&recipient).unwrap().unwrap().lamports);
+        assert_eq!(received, rent + wrapped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_set_token_2022_native_mint_update_rejects_lamport_overflow() {
+        use spl_token_2022_interface::{
+            extension::StateWithExtensions,
+            state::{Account as Token2022Account, Mint as Token2022Mint},
+        };
+
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let owner = Pubkey::new_unique();
+        let mint = spl_token_2022_interface::native_mint::id();
+        let token_program = spl_token_2022_interface::id();
+        let wrapped = 1_000_000_000;
+
+        let mut mint_data = vec![0; Token2022Mint::LEN];
+        Token2022Mint {
+            decimals: spl_token_2022_interface::native_mint::DECIMALS,
+            is_initialized: true,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut mint_data);
+        let mint_rent = client.context.svm_locker.with_svm_reader(|svm| {
+            svm.inner
+                .minimum_balance_for_rent_exemption(mint_data.len())
+        });
+        set_account(
+            &client,
+            &mint,
+            &Account {
+                lamports: mint_rent,
+                data: mint_data,
+                owner: token_program,
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+
+        let set_amount = |amount| {
+            client.rpc.set_token_account(
+                Some(client.context.clone()),
+                owner.to_string(),
+                mint.to_string(),
+                TokenAccountUpdate {
+                    amount: Some(amount),
+                    ..Default::default()
+                },
+                Some(token_program.to_string()),
+            )
+        };
+        set_amount(wrapped).await.unwrap();
+        let err = set_amount(u64::MAX)
+            .await
+            .expect_err("an amount that overflows lamports must be rejected");
+        assert!(
+            err.to_string()
+                .contains("Native token balance overflows lamports"),
+            "unexpected error: {err}"
+        );
+
+        let ata = get_associated_token_address_with_program_id(&owner, &mint, &token_program);
+        let account = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&ata).unwrap().unwrap());
+        let state = StateWithExtensions::<Token2022Account>::unpack(&account.data).unwrap();
+        let rent = client.context.svm_locker.with_svm_reader(|svm| {
+            svm.inner
+                .minimum_balance_for_rent_exemption(account.data.len())
+        });
+        assert_eq!(state.base.amount, wrapped);
+        assert_eq!(account.lamports, rent + wrapped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_set_token_2022_fee_mint_supports_real_transfer() {
+        use spl_token_2022_interface::{
+            extension::{
+                BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+                transfer_fee::TransferFeeConfig,
+            },
+            state::Mint as Token2022Mint,
+        };
+
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let source_owner = Keypair::new();
+        let destination_owner = Keypair::new();
+        let mint = Pubkey::new_unique();
+        let token_program = spl_token_2022_interface::id();
+        let mint_len = ExtensionType::try_calculate_account_len::<Token2022Mint>(&[
+            ExtensionType::TransferFeeConfig,
+        ])
+        .unwrap();
+        let mut mint_data = vec![0; mint_len];
+        {
+            let mut state =
+                StateWithExtensionsMut::<Token2022Mint>::unpack_uninitialized(&mut mint_data)
+                    .unwrap();
+            let config = state.init_extension::<TransferFeeConfig>(true).unwrap();
+            for fee in [
+                &mut config.older_transfer_fee,
+                &mut config.newer_transfer_fee,
+            ] {
+                fee.transfer_fee_basis_points = 100.into();
+                fee.maximum_fee = 100.into();
+            }
+            state.base = Token2022Mint {
+                supply: 500,
+                decimals: 0,
+                is_initialized: true,
+                ..Default::default()
+            };
+            state.pack_base();
+            state.init_account_type().unwrap();
+        }
+        let mint_rent = client.context.svm_locker.with_svm_reader(|svm| {
+            svm.inner
+                .minimum_balance_for_rent_exemption(mint_data.len())
+        });
+        set_account(
+            &client,
+            &mint,
+            &Account {
+                lamports: mint_rent,
+                data: mint_data,
+                owner: token_program,
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+        client
+            .context
+            .svm_locker
+            .airdrop(&source_owner.pubkey(), 1_000_000_000)
+            .unwrap()
+            .unwrap();
+
+        for (owner, amount) in [(&source_owner, 500), (&destination_owner, 0)] {
+            client
+                .rpc
+                .set_token_account(
+                    Some(client.context.clone()),
+                    owner.pubkey().to_string(),
+                    mint.to_string(),
+                    TokenAccountUpdate {
+                        amount: Some(amount),
+                        ..Default::default()
+                    },
+                    Some(token_program.to_string()),
+                )
+                .await
+                .unwrap();
+        }
+
+        let source_ata = get_associated_token_address_with_program_id(
+            &source_owner.pubkey(),
+            &mint,
+            &token_program,
+        );
+        let destination_ata = get_associated_token_address_with_program_id(
+            &destination_owner.pubkey(),
+            &mint,
+            &token_program,
+        );
+        let instruction = transfer_checked(
+            &token_program,
+            &source_ata,
+            &mint,
+            &destination_ata,
+            &source_owner.pubkey(),
+            &[&source_owner.pubkey()],
+            100,
+            0,
+        )
+        .unwrap();
+        let blockhash = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+        let transaction = Transaction::new_signed_with_payer(
+            &[instruction],
+            Some(&source_owner.pubkey()),
+            &[&source_owner],
+            blockhash,
+        );
+        let transfer_result = client
+            .context
+            .svm_locker
+            .with_svm_writer(|svm| svm.send_transaction(transaction.into(), false, false));
+        assert!(
+            transfer_result.is_ok(),
+            "a funded Token-2022 transfer-fee ATA should support a real transfer: {transfer_result:?}"
+        );
+        client.context.svm_locker.with_svm_reader(|svm| {
+            use spl_token_2022_interface::{
+                extension::{
+                    BaseStateWithExtensions, StateWithExtensions, immutable_owner::ImmutableOwner,
+                    transfer_fee::TransferFeeAmount,
+                },
+                state::Account as Token2022Account,
+            };
+            for (address, expected_amount) in [(source_ata, 400), (destination_ata, 99)] {
+                let account = svm.get_account(&address).unwrap().unwrap();
+                let state = StateWithExtensions::<Token2022Account>::unpack(&account.data).unwrap();
+                assert_eq!(state.base.amount, expected_amount);
+                assert!(state.get_extension::<ImmutableOwner>().is_ok());
+                assert!(
+                    account.lamports
+                        >= svm
+                            .inner
+                            .minimum_balance_for_rent_exemption(account.data.len())
+                );
+                let fee = state.get_extension::<TransferFeeAmount>().unwrap();
+                assert_eq!(
+                    u64::from(fee.withheld_amount),
+                    if address == destination_ata { 1 } else { 0 }
+                );
+            }
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_set_token_2022_ata_preserves_immutable_owner_rule() {
+        use spl_token_2022_interface::instruction::{AuthorityType, set_authority};
+
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let owner = Keypair::new();
+        let new_owner = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let token_program = spl_token_2022_interface::id();
+        let mut mint_data = [0u8; spl_token_2022_interface::state::Mint::LEN];
+        spl_token_2022_interface::state::Mint {
+            decimals: 0,
+            is_initialized: true,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut mint_data);
+        set_account(
+            &client,
+            &mint,
+            &Account {
+                lamports: 1_461_600,
+                data: mint_data.to_vec(),
+                owner: token_program,
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+        client
+            .context
+            .svm_locker
+            .airdrop(&owner.pubkey(), 1_000_000_000)
+            .unwrap()
+            .unwrap();
+        client
+            .rpc
+            .set_token_account(
+                Some(client.context.clone()),
+                owner.pubkey().to_string(),
+                mint.to_string(),
+                TokenAccountUpdate {
+                    amount: Some(100),
+                    ..Default::default()
+                },
+                Some(token_program.to_string()),
+            )
+            .await
+            .unwrap();
+
+        let ata =
+            get_associated_token_address_with_program_id(&owner.pubkey(), &mint, &token_program);
+        let instruction = set_authority(
+            &token_program,
+            &ata,
+            Some(&new_owner),
+            AuthorityType::AccountOwner,
+            &owner.pubkey(),
+            &[],
+        )
+        .unwrap();
+        let blockhash = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+        let transaction = Transaction::new_signed_with_payer(
+            &[instruction],
+            Some(&owner.pubkey()),
+            &[&owner],
+            blockhash,
+        );
+        let change_owner_result = client
+            .context
+            .svm_locker
+            .with_svm_writer(|svm| svm.send_transaction(transaction.into(), false, false));
+        assert_eq!(
+            change_owner_result
+                .expect_err("a Token-2022 ATA must reject owner changes")
+                .err,
+            solana_transaction_error::TransactionError::InstructionError(
+                0,
+                solana_instruction::error::InstructionError::Custom(
+                    spl_token_2022_interface::error::TokenError::ImmutableOwner as u32,
+                ),
+            )
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6480,6 +7092,143 @@ mod tests {
                 .await
                 .is_err(),
             "the wrong aesKey should fail rather than decrypt"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn profile_transaction_refuses_an_unsanitary_transaction() {
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let recent_blockhash = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+
+        for transaction in unsanitary_transactions(&Keypair::new(), recent_blockhash) {
+            let error = client
+                .rpc
+                .profile_transaction(
+                    Some(client.context.clone()),
+                    base64::engine::general_purpose::STANDARD
+                        .encode(bincode::serialize(&transaction).unwrap()),
+                    None,
+                    None,
+                )
+                .await
+                .expect_err("an unsanitary transaction must be refused");
+            assert_eq!(error.code, jsonrpc_core::ErrorCode::InvalidParams);
+            assert_eq!(error.message, UNSANITARY_TRANSACTION_ERROR);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_register_scenario_applies_overrides_when_the_next_slot_is_produced() {
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let (account_pubkey, instance) = client
+            .context
+            .svm_locker
+            .with_svm_writer(scheduled_override_fixture);
+        let account = || {
+            client.context.svm_locker.with_svm_reader(|svm_reader| {
+                svm_reader
+                    .inner
+                    .get_account(&account_pubkey)
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let scheduled_slots = || {
+            client
+                .context
+                .svm_locker
+                .with_svm_reader(|svm_reader| svm_reader.scheduled_overrides.keys().unwrap())
+        };
+        let before = account();
+        let mut scenario = Scenario::new("next slot".to_string(), String::new());
+        scenario.add_override(instance);
+
+        let response = client
+            .rpc
+            .register_scenario(Some(client.context.clone()), scenario, None)
+            .await
+            .expect("registering without a slot should succeed");
+
+        assert_eq!(response.context.slot, 123);
+        assert_eq!(account(), before, "registering must not apply anything");
+        assert_eq!(scheduled_slots(), vec![124]);
+
+        client
+            .context
+            .svm_locker
+            .confirm_current_block(&None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            &account().data[UNHEALTHY_OFFSET..UNHEALTHY_OFFSET + 16],
+            &1_234u128.to_le_bytes(),
+            "producing slot 124 applies its override"
+        );
+        assert!(scheduled_slots().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_register_scenario_rejects_a_produced_base_slot() {
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let (_, instance) = client
+            .context
+            .svm_locker
+            .with_svm_writer(scheduled_override_fixture);
+
+        for produced_slot in [123, 100] {
+            let mut scenario = Scenario::new("produced slot".to_string(), String::new());
+            scenario.add_override(instance.clone());
+
+            let error = client
+                .rpc
+                .register_scenario(Some(client.context.clone()), scenario, Some(produced_slot))
+                .await
+                .expect_err("a base slot that is already produced must be rejected");
+
+            assert_eq!(error.code, jsonrpc_core::ErrorCode::InvalidParams);
+            assert_eq!(
+                error.message,
+                format!("base slot {produced_slot} is already produced; the next slot is 124")
+            );
+        }
+        let scheduled_slots = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm_reader| svm_reader.scheduled_overrides.keys().unwrap());
+        assert!(scheduled_slots.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_register_scenario_rejects_a_relative_slot_that_overflows() {
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let (_, instance) = client
+            .context
+            .svm_locker
+            .with_svm_writer(scheduled_override_fixture);
+        let mut scenario = Scenario::new("overflow".to_string(), String::new());
+        scenario.add_override(instance.clone());
+        let mut far = instance;
+        far.scenario_relative_slot = u64::MAX;
+        scenario.add_override(far);
+
+        let error = client
+            .rpc
+            .register_scenario(Some(client.context.clone()), scenario, None)
+            .await
+            .expect_err("a relative slot that overflows must be rejected");
+
+        assert_eq!(error.code, jsonrpc_core::ErrorCode::InvalidParams);
+        let scheduled_slots = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm_reader| svm_reader.scheduled_overrides.keys().unwrap());
+        assert!(
+            scheduled_slots.is_empty(),
+            "nothing may be scheduled when one override is rejected"
         );
     }
 }

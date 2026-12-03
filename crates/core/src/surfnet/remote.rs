@@ -1,6 +1,12 @@
-use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    str::FromStr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use async_trait::async_trait;
+use jsonrpc_core::futures::future::try_join_all;
 use serde_json::json;
 use solana_account::Account;
 use solana_account_decoder::UiAccount;
@@ -33,6 +39,7 @@ use solana_rpc_client_api::client_error::{
     Error as ClientError, ErrorKind as ClientErrorKind, Result as ClientResult,
 };
 use solana_signature::Signature;
+use solana_sysvar::last_restart_slot::{self, LastRestartSlot};
 use solana_transaction_status::{EncodedConfirmedTransactionWithStatusMeta, UiConfirmedBlock};
 use surfpool_types::sanitized_datasource_url;
 
@@ -54,6 +61,8 @@ use crate::{
 const DATASOURCE_DEADLINE: Duration = Duration::from_secs(60);
 const DATASOURCE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const DATASOURCE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Maximum number of pubkeys accepted by a single `getMultipleAccounts` request.
+const MAX_MULTIPLE_ACCOUNTS: usize = 100;
 
 fn sanitized_client_error(error: &ClientError, datasource_url: &str) -> String {
     let endpoint =
@@ -99,16 +108,34 @@ fn sanitized_client_error(error: &ClientError, datasource_url: &str) -> String {
     }
 }
 
-/// The datasource's answer for a `Mint` filter it cannot resolve: JSON-RPC `-32602` with
-/// `could not find mint`. Any other `-32602` (bad encoding, bad program filter) is a request
-/// error the caller must see.
+/// The datasource's answer for a mint it cannot resolve: JSON-RPC `-32602` with
+/// `could not find mint`. Any other `-32602` (bad encoding, bad program filter, `not a Token
+/// mint`) is a request error the caller must see.
+fn is_unknown_mint_error(error: &ClientError) -> bool {
+    matches!(
+        error.kind(),
+        ClientErrorKind::RpcError(RpcError::RpcResponseError { code: -32602, message, .. })
+            if message.contains("could not find mint")
+    )
+}
+
+/// [`is_unknown_mint_error`] for a token-accounts request: only a `Mint` filter can be answered
+/// by an unknown mint.
 fn is_unknown_mint(filter: &TokenAccountsFilter, error: &ClientError) -> bool {
-    matches!(filter, TokenAccountsFilter::Mint(_))
-        && matches!(
-            error.kind(),
-            ClientErrorKind::RpcError(RpcError::RpcResponseError { code: -32602, message, .. })
-                if message.contains("could not find mint")
-        )
+    matches!(filter, TokenAccountsFilter::Mint(_)) && is_unknown_mint_error(error)
+}
+
+/// Drops the URL a transport error carries.
+fn without_datasource_url(error: ClientError) -> ClientError {
+    let ClientError { request, kind } = error;
+    let kind = match *kind {
+        ClientErrorKind::Reqwest(error) => ClientErrorKind::Reqwest(error.without_url()),
+        kind => kind,
+    };
+    ClientError {
+        request,
+        kind: Box::new(kind),
+    }
 }
 
 /// Bounds how long the sender it wraps may take, so a datasource that stops
@@ -132,7 +159,7 @@ impl<S: RpcSender + Send + Sync> RpcSender for DeadlineSender<S> {
         params: serde_json::Value,
     ) -> ClientResult<serde_json::Value> {
         match tokio::time::timeout(self.deadline, self.inner.send(request, params)).await {
-            Ok(response) => response,
+            Ok(response) => response.map_err(without_datasource_url),
             // Scheme and host only. This message reaches a client through
             // JSON-RPC error data, and a datasource URL carries credentials in
             // its query, its path, and its userinfo. A URL that will not parse
@@ -157,10 +184,90 @@ impl<S: RpcSender + Send + Sync> RpcSender for DeadlineSender<S> {
     }
 }
 
+/// How many threads [`datasource_runtime`] runs on. They only wait on sockets
+/// and decode responses, so two serve every surfnet in the process.
+const DATASOURCE_RUNTIME_THREADS: usize = 2;
+
+/// The runtime every datasource request runs on, shared by the whole process.
+///
+/// A pooled HTTP connection is driven by a task on the runtime that opened
+/// it, and any later request can draw it from the pool. Each HTTP RPC worker
+/// is a runtime with a single thread, and handlers such as `requestAirdrop`
+/// block that thread until the runloop has done their work. A connection that
+/// worker opened then cannot make progress: a runloop fetch that draws it
+/// waits out [`DATASOURCE_HTTP_TIMEOUT`] while the blocked handler waits on the
+/// runloop. Opening every connection on a runtime nothing blocks keeps them
+/// all live.
+fn datasource_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(DATASOURCE_RUNTIME_THREADS)
+            .thread_name("surfpool-datasource")
+            .enable_all()
+            .build()
+            .expect("unable to start the datasource runtime")
+    })
+}
+
+/// Runs the sender it wraps on [`datasource_runtime`], whichever runtime the
+/// call comes from.
+struct DatasourceRuntimeSender<S> {
+    inner: Arc<S>,
+}
+
+impl<S> DatasourceRuntimeSender<S> {
+    fn new(inner: S) -> Self {
+        DatasourceRuntimeSender {
+            inner: Arc::new(inner),
+        }
+    }
+}
+
+#[async_trait]
+impl<S: RpcSender + Send + Sync + 'static> RpcSender for DatasourceRuntimeSender<S> {
+    async fn send(
+        &self,
+        request: RpcRequest,
+        params: serde_json::Value,
+    ) -> ClientResult<serde_json::Value> {
+        let inner = Arc::clone(&self.inner);
+        let mut task = AbortOnDrop(
+            datasource_runtime().spawn(async move { inner.send(request, params).await }),
+        );
+        match (&mut task.0).await {
+            Ok(response) => response,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(ClientErrorKind::Custom(format!(
+                "{request:?} to the datasource was cancelled: {error}"
+            ))
+            .into()),
+        }
+    }
+
+    fn get_transport_stats(&self) -> RpcTransportStats {
+        self.inner.get_transport_stats()
+    }
+
+    fn url(&self) -> String {
+        self.inner.url()
+    }
+}
+
+/// Aborts the task it holds when dropped, so a caller that stops waiting (at
+/// [`DATASOURCE_DEADLINE`], say) does not leave its request running.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The RPC client a surfnet reaches its datasource through: an HTTP transport
-/// wrapped in a [`DeadlineSender`], assembled behind one constructor so that
-/// layers added later (tracing, recording, a retry policy) land here without
-/// touching a public signature.
+/// run on [`datasource_runtime`] and wrapped in a [`DeadlineSender`], assembled
+/// behind one constructor so that layers added later (tracing, recording, a
+/// retry policy) land here without touching a public signature.
 struct SurfpoolRpcClient {
     client: RpcClient,
 }
@@ -173,7 +280,7 @@ impl SurfpoolRpcClient {
             .pool_idle_timeout(DATASOURCE_POOL_IDLE_TIMEOUT)
             .build()?;
         let sender = DeadlineSender::new(
-            HttpSender::new_with_client(remote_rpc_url, client),
+            DatasourceRuntimeSender::new(HttpSender::new_with_client(remote_rpc_url, client)),
             DATASOURCE_DEADLINE,
         );
         let client = RpcClient::new_sender(
@@ -200,6 +307,14 @@ impl SomeRemoteCtx for Option<SurfnetRemoteClient> {
     }
 }
 
+/// Clears `min_context_slot` from [RpcAccountInfoConfig], since this value is only relevant against the local surfnet, not the upstream.
+fn clear_min_context_slot(config: &RpcAccountInfoConfig) -> RpcAccountInfoConfig {
+    RpcAccountInfoConfig {
+        min_context_slot: None,
+        ..config.clone()
+    }
+}
+
 impl SurfnetRemoteClient {
     pub fn new<U: ToString>(remote_rpc_url: U) -> Self {
         Self::try_new(remote_rpc_url).expect("unable to initialize datasource client")
@@ -217,6 +332,16 @@ impl SurfnetRemoteClient {
 
     pub async fn get_epoch_schedule(&self) -> SurfpoolResult<EpochSchedule> {
         self.client.get_epoch_schedule().await.map_err(Into::into)
+    }
+
+    pub async fn get_last_restart_slot(&self) -> SurfpoolResult<LastRestartSlot> {
+        let account = self
+            .client
+            .get_account(&last_restart_slot::ID)
+            .await
+            .map_err(|e| SurfpoolError::get_account(last_restart_slot::ID, e))?;
+        wincode::deserialize(&account.data)
+            .map_err(|e| SurfpoolError::internal(format!("Invalid LastRestartSlot sysvar: {e}")))
     }
 
     pub async fn get_account(
@@ -281,6 +406,36 @@ impl SurfnetRemoteClient {
         Ok(result)
     }
 
+    /// Fetches raw accounts via `getMultipleAccounts`, splitting the request into
+    /// batches of [`MAX_MULTIPLE_ACCOUNTS`] to stay within the RPC limit. Batches
+    /// are requested concurrently, so a slow datasource costs one request
+    /// deadline rather than one per batch. Results are returned in the same
+    /// order as `pubkeys`.
+    async fn fetch_multiple_accounts_chunked(
+        &self,
+        pubkeys: &[Pubkey],
+        commitment_config: CommitmentConfig,
+    ) -> SurfpoolResult<Vec<Option<Account>>> {
+        let batches = try_join_all(
+            pubkeys
+                .chunks(MAX_MULTIPLE_ACCOUNTS)
+                .map(|chunk| async move {
+                    self.client
+                        .get_multiple_accounts_with_commitment(chunk, commitment_config)
+                        .await
+                        .map(|response| response.value)
+                        .map_err(|error| {
+                            SurfpoolError::get_multiple_accounts(
+                                chunk,
+                                sanitized_client_error(&error, &self.client.url()),
+                            )
+                        })
+                }),
+        )
+        .await?;
+        Ok(batches.into_iter().flatten().collect())
+    }
+
     pub async fn get_multiple_accounts(
         &self,
         pubkeys: &[Pubkey],
@@ -290,11 +445,8 @@ impl SurfnetRemoteClient {
         let fetch_start = std::time::Instant::now();
 
         let remote_accounts = self
-            .client
-            .get_multiple_accounts_with_commitment(pubkeys, commitment_config)
-            .await
-            .map_err(SurfpoolError::get_multiple_accounts)?
-            .value;
+            .fetch_multiple_accounts_chunked(pubkeys, commitment_config)
+            .await?;
         debug!("Fetched {:?} accounts from remote", pubkeys);
         debug!(
             "Found accounts for pubkeys: {:#?}",
@@ -358,11 +510,8 @@ impl SurfnetRemoteClient {
             let account_pubkeys: Vec<Pubkey> = account_buffer.iter().map(|p| p.2).collect();
 
             let binding_remote_accounts = self
-                .client
-                .get_multiple_accounts_with_commitment(&account_pubkeys, commitment_config)
-                .await
-                .map_err(SurfpoolError::get_multiple_accounts)?
-                .value;
+                .fetch_multiple_accounts_chunked(&account_pubkeys, commitment_config)
+                .await?;
 
             debug!(
                 "Fetched {} additional accounts from remote",
@@ -426,9 +575,10 @@ impl SurfnetRemoteClient {
         signature: Signature,
         config: RpcTransactionConfig,
         latest_absolute_slot: u64,
+        finalized_slot: Slot,
     ) -> GetTransactionResult {
         match self
-            .try_get_transaction(signature, config, latest_absolute_slot)
+            .try_get_transaction(signature, config, latest_absolute_slot, finalized_slot)
             .await
         {
             Ok(result) => result,
@@ -444,6 +594,7 @@ impl SurfnetRemoteClient {
         signature: Signature,
         config: RpcTransactionConfig,
         latest_absolute_slot: u64,
+        finalized_slot: Slot,
     ) -> SurfpoolResult<GetTransactionResult> {
         let transaction = self
             .client
@@ -461,7 +612,9 @@ impl SurfnetRemoteClient {
 
         Ok(match transaction {
             Some(tx) => {
-                GetTransactionResult::found_transaction(signature, tx, latest_absolute_slot)
+                // A remote transaction's slot can be ahead of the local chain's.
+                let blocks_after = latest_absolute_slot.saturating_sub(tx.slot);
+                GetTransactionResult::found_transaction(signature, tx, blocks_after, finalized_slot)
             }
             None => GetTransactionResult::None(signature),
         })
@@ -486,7 +639,11 @@ impl SurfnetRemoteClient {
             .client
             .send(
                 RpcRequest::GetTokenAccountsByOwner,
-                json!([owner.to_string(), token_account_filter, config]),
+                json!([
+                    owner.to_string(),
+                    token_account_filter,
+                    clear_min_context_slot(config)
+                ]),
             )
             .await;
         match res {
@@ -510,11 +667,24 @@ impl SurfnetRemoteClient {
         mint: &Pubkey,
         commitment_config: CommitmentConfig,
     ) -> SurfpoolResult<Vec<RpcTokenAccountBalance>> {
-        self.client
+        let res = self
+            .client
             .get_token_largest_accounts_with_commitment(mint, commitment_config)
-            .await
-            .map(|response| response.value)
-            .map_err(|e| SurfpoolError::get_token_largest_accounts(*mint, e))
+            .await;
+        match res {
+            Ok(res) => Ok(res.value),
+            // A mint that exists only on this surfnet is `could not find mint` upstream. That is
+            // a definite "no remote holders", not a failed lookup, and must not discard the
+            // local accounts the caller merges with.
+            Err(e) if is_unknown_mint_error(&e) => {
+                log::debug!(
+                    "datasource does not know mint {mint} in getTokenLargestAccounts; answering \
+                     from local accounts only"
+                );
+                Ok(vec![])
+            }
+            Err(e) => Err(SurfpoolError::get_token_largest_accounts(*mint, e)),
+        }
     }
 
     pub async fn get_token_accounts_by_delegate(
@@ -541,7 +711,11 @@ impl SurfnetRemoteClient {
             .client
             .send(
                 RpcRequest::GetTokenAccountsByDelegate,
-                json!([delegate.to_string(), token_account_filter, config]),
+                json!([
+                    delegate.to_string(),
+                    token_account_filter,
+                    clear_min_context_slot(config)
+                ]),
             )
             .await;
 
@@ -562,7 +736,7 @@ impl SurfnetRemoteClient {
                     RpcProgramAccountsConfig {
                         filters,
                         with_context: Some(false),
-                        account_config,
+                        account_config: clear_min_context_slot(&account_config),
                         ..Default::default()
                     },
                 )
@@ -647,12 +821,27 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
-    use solana_client::rpc_request::RpcResponseErrorData;
+    use solana_client::{
+        rpc_config::{RpcContextConfig, RpcProgramAccountsConfig, RpcTokenAccountsFilter},
+        rpc_custom_error::RpcCustomError,
+        rpc_request::RpcResponseErrorData,
+    };
 
     use super::*;
-    use crate::surfnet::{locker::SurfnetSvmLocker, svm::SurfnetSvm};
+    use crate::{
+        rpc::{
+            accounts_data::{AccountsData, SurfpoolAccountsDataRpc},
+            accounts_scan::{AccountsScan, SurfpoolAccountsScanRpc},
+            minimal::{Minimal, SurfpoolMinimalRpc},
+        },
+        surfnet::{locker::SurfnetSvmLocker, svm::SurfnetSvm},
+        tests::helpers::TestSetup,
+    };
 
     struct ReturnsNull {
         requests: Arc<Mutex<Vec<(RpcRequest, serde_json::Value)>>>,
@@ -767,6 +956,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_remote_transaction_failure_does_not_disclose_datasource_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("test server should bind");
@@ -774,22 +965,17 @@ mod tests {
             .local_addr()
             .expect("test server should have a local address");
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("test server should accept");
+            let (mut stream, _) = listener.accept().await.expect("test server should accept");
             let mut request = [0u8; 4096];
-            stream
-                .readable()
+            let bytes_read = stream
+                .read(&mut request)
                 .await
-                .expect("request stream should become readable");
-            stream
-                .try_read(&mut request)
                 .expect("test server should read the request");
+            assert!(bytes_read > 0, "test server should receive a request");
             let response = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
             stream
-                .writable()
+                .write_all(response)
                 .await
-                .expect("response stream should become writable");
-            stream
-                .try_write(response)
                 .expect("test server should write the response");
         });
         let datasource =
@@ -798,7 +984,7 @@ mod tests {
         let signature = Signature::new_unique();
 
         let error = match client
-            .try_get_transaction(signature, RpcTransactionConfig::default(), 0)
+            .try_get_transaction(signature, RpcTransactionConfig::default(), 0, 1)
             .await
         {
             Ok(_) => panic!("an HTTP failure should reach the caller"),
@@ -907,6 +1093,113 @@ mod tests {
         assert_eq!(requests[0].1[1]["commitment"], "confirmed");
     }
 
+    /// Answers `getMultipleAccounts` with one account per requested pubkey whose
+    /// data is that pubkey's bytes. Earlier requests answer later, so batches
+    /// complete out of order.
+    struct EchoesPubkeysInReverseOrder {
+        requests: Arc<Mutex<Vec<(RpcRequest, serde_json::Value)>>>,
+    }
+
+    #[async_trait]
+    impl RpcSender for EchoesPubkeysInReverseOrder {
+        async fn send(
+            &self,
+            request: RpcRequest,
+            params: serde_json::Value,
+        ) -> ClientResult<serde_json::Value> {
+            let request_index = {
+                let mut requests = self
+                    .requests
+                    .lock()
+                    .expect("request recorder mutex should not be poisoned");
+                requests.push((request, params.clone()));
+                requests.len()
+            };
+            tokio::time::sleep(Duration::from_millis(30 / request_index as u64)).await;
+
+            let accounts: Vec<serde_json::Value> = params[0]
+                .as_array()
+                .expect("getMultipleAccounts params should start with pubkeys")
+                .iter()
+                .map(|pubkey| {
+                    let pubkey = Pubkey::from_str(pubkey.as_str().unwrap()).unwrap();
+                    let account = Account {
+                        lamports: 1,
+                        data: pubkey.to_bytes().to_vec(),
+                        owner: Pubkey::default(),
+                        executable: false,
+                        rent_epoch: 0,
+                    };
+                    json!(solana_account_decoder::encode_ui_account(
+                        &pubkey,
+                        &account,
+                        solana_account_decoder::UiAccountEncoding::Base64,
+                        None,
+                        None,
+                    ))
+                })
+                .collect();
+            Ok(json!({
+                "context": { "slot": 1 },
+                "value": accounts,
+            }))
+        }
+
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            RpcTransportStats::default()
+        }
+
+        fn url(&self) -> String {
+            "http://echoes-pubkeys.example".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn multiple_account_fetch_batches_requests_over_the_rpc_limit() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let client = SurfnetRemoteClient {
+            client: RpcClient::new_sender(
+                EchoesPubkeysInReverseOrder {
+                    requests: Arc::clone(&requests),
+                },
+                RpcClientConfig::default(),
+            )
+            .into(),
+        };
+
+        let pubkeys: Vec<Pubkey> = (0..MAX_MULTIPLE_ACCOUNTS * 2 + 50)
+            .map(|_| Pubkey::new_unique())
+            .collect();
+        let results = client
+            .get_multiple_accounts(&pubkeys, CommitmentConfig::confirmed())
+            .await
+            .expect("remote account fetch should succeed");
+
+        assert_eq!(results.len(), pubkeys.len());
+        for (result, pubkey) in results.iter().zip(&pubkeys) {
+            let GetAccountResult::FoundAccount(found, account, _) = result else {
+                panic!("expected an account for {pubkey}");
+            };
+            assert_eq!(found, pubkey);
+            assert_eq!(account.data, pubkey.to_bytes());
+        }
+
+        let requests = requests
+            .lock()
+            .expect("request recorder mutex should not be poisoned");
+        let batch_sizes: Vec<usize> = requests
+            .iter()
+            .map(|(request, params)| {
+                assert_eq!(*request, RpcRequest::GetMultipleAccounts);
+                params[0].as_array().map_or(0, Vec::len)
+            })
+            .collect();
+        assert_eq!(
+            batch_sizes,
+            vec![MAX_MULTIPLE_ACCOUNTS, MAX_MULTIPLE_ACCOUNTS, 50]
+        );
+    }
+
     #[test]
     fn cloned_remote_clients_share_the_rpc_client() {
         let client = SurfnetRemoteClient::new("http://127.0.0.1:8899");
@@ -973,6 +1266,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_transport_failure_does_not_disclose_the_datasource_credentials() {
+        // Bind an OS-assigned port and release it, so nothing listens there and
+        // every request fails to connect.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("a local port should be free")
+            .local_addr()
+            .expect("the listener should have a local address")
+            .port();
+        let secrets = [
+            format!("http://127.0.0.1:{port}/?api-key=SUPERSECRET"),
+            format!("http://127.0.0.1:{port}/SUPERSECRET"),
+            format!("http://user:SUPERSECRET@127.0.0.1:{port}"),
+        ];
+
+        for url in secrets {
+            let sender = DeadlineSender::new(HttpSender::new(url), Duration::from_secs(5));
+
+            let error = sender
+                .send(RpcRequest::GetSlot, serde_json::Value::Null)
+                .await
+                .expect_err("a datasource with no listener should not succeed");
+
+            assert!(
+                matches!(error.kind(), ClientErrorKind::Reqwest(error) if error.is_connect()),
+                "the failure should come from the transport, not the deadline: {error}"
+            );
+            let message = error.to_string();
+            assert!(
+                !message.contains("SUPERSECRET"),
+                "the failure disclosed the datasource credential: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_datasource_that_never_answers_is_an_error_rather_than_a_wait() {
         let sender = DeadlineSender::new(
             NeverAnswers("http://never.example".to_string()),
@@ -997,6 +1325,113 @@ mod tests {
             message.contains("GetSlot"),
             "the failure should identify the request: {message}"
         );
+    }
+
+    /// Each HTTP RPC worker is a runtime with a single thread, and handlers
+    /// such as `requestAirdrop` block that thread until the runloop has done
+    /// their work. A datasource connection a worker opened has to keep serving
+    /// the runloop once that worker blocks; otherwise the runloop's fetch waits
+    /// out the HTTP timeout, and the blocked handler waits with it.
+    #[test]
+    fn a_blocked_rpc_worker_does_not_stall_datasource_reads_from_the_runloop() {
+        let server = tokio::runtime::Runtime::new().expect("server runtime should build");
+        let (url, connections) = serve_slot_with_keep_alive(&server);
+        let client = SurfnetRemoteClient::new(url);
+        let worker = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("worker runtime should build");
+
+        // A read served on the worker opens the pooled connection.
+        let reader = client.clone();
+        let opened = worker
+            .block_on(worker.spawn(async move { reader.client.get_slot().await }))
+            .expect("the worker's read should finish");
+        assert_eq!(opened.expect("the worker's read should answer"), 7);
+
+        // A handler then parks the worker's only thread.
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        worker.spawn(async move {
+            parked_tx.send(()).expect("the test should await the park");
+            let _ = release_rx.recv();
+        });
+        parked_rx.recv().expect("the worker should park");
+
+        let runloop = tokio::runtime::Runtime::new().expect("runloop runtime should build");
+        let answer = runloop.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), client.client.get_slot()).await
+        });
+        let _ = release_tx.send(());
+        worker.shutdown_background();
+
+        let slot = answer.expect("the runloop's read should not wait on the blocked worker");
+        assert_eq!(slot.expect("the runloop's read should answer"), 7);
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "the runloop's read should reuse the connection the worker opened"
+        );
+    }
+
+    /// A datasource on `runtime` that answers every JSON-RPC request with slot 7
+    /// and keeps each connection open for the next request, as providers do.
+    /// Returns its URL and the number of connections it has accepted; it stops
+    /// with `runtime`.
+    fn serve_slot_with_keep_alive(runtime: &tokio::runtime::Runtime) -> (String, Arc<AtomicUsize>) {
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("test server should bind");
+        let address = listener
+            .local_addr()
+            .expect("test server should have a local address");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(answer_until_closed(stream));
+            }
+        });
+        (format!("http://{address}"), connections)
+    }
+
+    async fn answer_until_closed(stream: tokio::net::TcpStream) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let mut stream = BufReader::new(stream);
+        loop {
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().expect("content length should parse");
+                }
+            }
+            let mut request = vec![0; content_length];
+            stream
+                .read_exact(&mut request)
+                .await
+                .expect("test server should read the request");
+            let body = br#"{"jsonrpc":"2.0","result":7,"id":1}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(&[head.as_bytes(), body].concat())
+                .await
+                .expect("test server should answer");
+        }
     }
 
     struct RejectsUnknownMint;
@@ -1184,5 +1619,219 @@ mod tests {
 
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].pubkey, token_account_pubkey.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forwarded_reads_leave_min_context_slot_to_the_surfnet() {
+        let requests = Arc::new(Mutex::new(vec![]));
+        let client = SurfnetRemoteClient {
+            client: RpcClient::new_sender(
+                ReturnsNull {
+                    requests: Arc::clone(&requests),
+                },
+                RpcClientConfig::default(),
+            )
+            .into(),
+        };
+        let config = RpcAccountInfoConfig {
+            min_context_slot: Some(42),
+            ..Default::default()
+        };
+        let token_program = TokenAccountsFilter::ProgramId(spl_token_interface::ID);
+
+        // Only what was sent matters; a null answer is not a valid response.
+        let _ = client
+            .get_token_accounts_by_owner(Pubkey::new_unique(), &token_program, &config)
+            .await;
+        let _ = client
+            .get_token_accounts_by_delegate(Pubkey::new_unique(), &token_program, &config)
+            .await;
+        let _ = client
+            .get_program_accounts(&Pubkey::new_unique(), config, None)
+            .await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            [
+                &requests[0].1[2]["minContextSlot"],
+                &requests[1].1[2]["minContextSlot"],
+                &requests[2].1[1]["minContextSlot"],
+            ],
+            [&serde_json::Value::Null; 3]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_refused_for_min_context_slot_never_reaches_the_datasource() {
+        let requests = Arc::new(Mutex::new(vec![]));
+        let mut setup = TestSetup::new(SurfpoolAccountsDataRpc);
+        setup.context.remote_rpc_client = Some(SurfnetRemoteClient {
+            client: RpcClient::new_sender(
+                ReturnsNull {
+                    requests: Arc::clone(&requests),
+                },
+                RpcClientConfig::default(),
+            )
+            .into(),
+        });
+        let processed = setup.context.svm_locker.get_latest_absolute_slot();
+        let context = RpcContextConfig {
+            commitment: Some(CommitmentConfig::processed()),
+            min_context_slot: Some(processed + 1),
+        };
+        let config = RpcAccountInfoConfig {
+            commitment: context.commitment,
+            min_context_slot: context.min_context_slot,
+            ..Default::default()
+        };
+        let meta = || Some(setup.context.clone());
+        let pubkey = || Pubkey::new_unique().to_string();
+        let token_program =
+            || RpcTokenAccountsFilter::ProgramId(spl_token_interface::ID.to_string());
+
+        let refusals = [
+            (SurfpoolAccountsDataRpc.get_account_info(meta(), pubkey(), Some(config.clone())))
+                .await
+                .err(),
+            (SurfpoolAccountsDataRpc.get_multiple_accounts(
+                meta(),
+                vec![pubkey()],
+                Some(config.clone()),
+            ))
+            .await
+            .err(),
+            (SurfpoolMinimalRpc.get_balance(meta(), pubkey(), Some(context)))
+                .await
+                .err(),
+            (SurfpoolAccountsScanRpc.get_program_accounts(
+                meta(),
+                pubkey(),
+                Some(RpcProgramAccountsConfig {
+                    account_config: config.clone(),
+                    ..Default::default()
+                }),
+            ))
+            .await
+            .err(),
+            (SurfpoolAccountsScanRpc.get_token_accounts_by_owner(
+                meta(),
+                pubkey(),
+                token_program(),
+                Some(config.clone()),
+            ))
+            .await
+            .err(),
+            (SurfpoolAccountsScanRpc.get_token_accounts_by_delegate(
+                meta(),
+                pubkey(),
+                token_program(),
+                Some(config),
+            ))
+            .await
+            .err(),
+        ];
+
+        let not_reached: jsonrpc_core::Error = RpcCustomError::MinContextSlotNotReached {
+            context_slot: processed,
+        }
+        .into();
+        assert_eq!(refusals, [(); 6].map(|_| Some(not_reached.clone())));
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "the datasource was asked"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn any_other_invalid_params_rejection_on_largest_accounts_is_still_an_error() {
+        let client = SurfnetRemoteClient {
+            client: RpcClient::new_sender(RejectsParams, RpcClientConfig::default()).into(),
+        };
+
+        let error = client
+            .get_token_largest_accounts(&Pubkey::new_unique(), CommitmentConfig::default())
+            .await
+            .expect_err("a rejected parameter is a request error, not an empty answer");
+
+        assert!(error.to_string().contains("unsupported encoding"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fork_born_mint_keeps_its_local_largest_accounts() {
+        use solana_account::Account;
+        use solana_program_pack::Pack;
+        use spl_token_interface::state::{Account as TokenAccount, AccountState};
+
+        let (svm, _, _) = SurfnetSvm::default();
+        let locker = SurfnetSvmLocker::new(svm);
+        let mint = Pubkey::new_unique();
+        let holder = Pubkey::new_unique();
+        let mut data = vec![0u8; TokenAccount::LEN];
+        TokenAccount {
+            mint,
+            owner: Pubkey::new_unique(),
+            amount: 42,
+            state: AccountState::Initialized,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut data);
+        locker.with_svm_writer(|svm| {
+            svm.set_account(
+                &holder,
+                Account {
+                    lamports: 2_039_280,
+                    data,
+                    owner: spl_token_interface::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        });
+        let remote = SurfnetRemoteClient {
+            client: RpcClient::new_sender(RejectsUnknownMint, RpcClientConfig::default()).into(),
+        };
+
+        let accounts = locker
+            .get_token_largest_accounts(&Some((remote, CommitmentConfig::default())), &mint)
+            .await
+            .expect("local holders survive a datasource that has never seen the mint")
+            .inner;
+
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].address, holder.to_string());
+        assert_eq!(accounts[0].amount.amount, "42");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mint_unknown_to_the_datasource_has_no_remote_largest_accounts() {
+        let client = SurfnetRemoteClient {
+            client: RpcClient::new_sender(RejectsUnknownMint, RpcClientConfig::default()).into(),
+        };
+
+        let accounts = client
+            .get_token_largest_accounts(&Pubkey::new_unique(), CommitmentConfig::default())
+            .await
+            .expect("a mint the datasource has never seen has no remote holders, not a failure");
+
+        assert!(accounts.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_largest_accounts_provider_failure_is_still_an_error() {
+        let client = SurfnetRemoteClient {
+            client: RpcClient::new_sender(ReturnsError, RpcClientConfig::default()).into(),
+        };
+
+        let error = client
+            .get_token_largest_accounts(&Pubkey::new_unique(), CommitmentConfig::default())
+            .await
+            .expect_err("a provider failure must not be reported as an empty answer");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to get largest token accounts")
+        );
     }
 }

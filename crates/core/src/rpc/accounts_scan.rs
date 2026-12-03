@@ -1,22 +1,23 @@
 #![allow(clippy::unit_cmp)]
 
-use jsonrpc_core::{BoxFuture, Error as JsonRpcCoreError, ErrorCode, Result};
+use jsonrpc_core::{BoxFuture, Result};
 use jsonrpc_derive::rpc;
 use solana_client::{
     rpc_config::{
         RpcAccountInfoConfig, RpcLargestAccountsConfig, RpcProgramAccountsConfig, RpcSupplyConfig,
         RpcTokenAccountsFilter,
     },
-    rpc_request::TokenAccountsFilter,
     rpc_response::{
-        OptionalContext, RpcAccountBalance, RpcKeyedAccount, RpcResponseContext, RpcSupply,
-        RpcTokenAccountBalance,
+        OptionalContext, RpcAccountBalance, RpcKeyedAccount, RpcSupply, RpcTokenAccountBalance,
     },
 };
 use solana_commitment_config::CommitmentConfig;
 use solana_rpc_client_api::response::Response as RpcResponse;
 
-use super::{RunloopContext, State, SurfnetRpcContext, utils::verify_pubkey};
+use super::{
+    RunloopContext, State, SurfnetRpcContext,
+    utils::{optimize_filters, verify_filters, verify_pubkey, verify_token_account_filter},
+};
 use crate::surfnet::locker::SvmAccessContext;
 
 #[rpc]
@@ -481,22 +482,16 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
         };
 
         Box::pin(async move {
-            let current_slot = svm_locker.get_latest_absolute_slot();
+            let mut filters = config.filters;
+            if let Some(filters) = filters.as_mut() {
+                verify_filters(filters)?;
+                optimize_filters(filters);
+            }
 
             let account_config = config.account_config;
-
-            if let Some(min_context_slot_val) = account_config.min_context_slot.as_ref() {
-                if current_slot < *min_context_slot_val {
-                    return Err(JsonRpcCoreError {
-                        code: ErrorCode::InternalError,
-                        message: format!(
-                            "Node's current slot {} is less than requested minContextSlot {}",
-                            current_slot, min_context_slot_val
-                        ),
-                        data: None,
-                    });
-                }
-            }
+            // The locker reads the value under its own guard after any fetch, so take the slot first.
+            let read =
+                svm_locker.read_slot(account_config.commitment, account_config.min_context_slot)?;
 
             // Get program-owned accounts from the account registry
             let program_accounts = svm_locker
@@ -504,16 +499,13 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
                     &remote_ctx.map(|(client, _)| client),
                     &program_id,
                     account_config,
-                    config.filters,
+                    filters,
                 )
                 .await?
                 .inner;
 
             if config.with_context.unwrap_or(false) {
-                Ok(OptionalContext::Context(RpcResponse {
-                    context: RpcResponseContext::new(current_slot),
-                    value: program_accounts,
-                }))
+                Ok(OptionalContext::Context(read.respond(program_accounts)))
             } else {
                 Ok(OptionalContext::NoContext(program_accounts))
             }
@@ -535,16 +527,14 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
         };
 
         Box::pin(async move {
+            // The locker reads the value under its own guard after any fetch, so take the slot first.
+            let read = svm_locker.read_slot(config.commitment, None)?;
             let SvmAccessContext {
-                slot,
                 inner: largest_accounts,
                 ..
             } = svm_locker.get_largest_accounts(&remote_ctx, config).await?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: largest_accounts,
-            })
+            Ok(read.respond(largest_accounts))
         })
     }
 
@@ -560,7 +550,8 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
 
         Box::pin(async move {
             svm_locker.with_svm_reader(|svm_reader| {
-                let slot = svm_reader.get_latest_absolute_slot();
+                let read =
+                    svm_reader.read_slot(config.as_ref().and_then(|c| c.commitment), None)?;
 
                 // Check if we should exclude non-circulating accounts list
                 let exclude_accounts = config
@@ -568,19 +559,16 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
                     .map(|c| c.exclude_non_circulating_accounts_list)
                     .unwrap_or(false);
 
-                Ok(RpcResponse {
-                    context: RpcResponseContext::new(slot),
-                    value: RpcSupply {
-                        total: svm_reader.total_supply,
-                        circulating: svm_reader.circulating_supply,
-                        non_circulating: svm_reader.non_circulating_supply,
-                        non_circulating_accounts: if exclude_accounts {
-                            vec![]
-                        } else {
-                            svm_reader.non_circulating_accounts.clone()
-                        },
+                Ok(read.respond(RpcSupply {
+                    total: svm_reader.total_supply,
+                    circulating: svm_reader.circulating_supply,
+                    non_circulating: svm_reader.non_circulating_supply,
+                    non_circulating_accounts: if exclude_accounts {
+                        vec![]
+                    } else {
+                        svm_reader.non_circulating_accounts.clone()
                     },
-                })
+                }))
             })
         })
     }
@@ -605,18 +593,16 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
         };
 
         Box::pin(async move {
+            // The locker reads the value under its own guard after any fetch, so take the slot first.
+            let read = svm_locker.read_slot(commitment, None)?;
             let SvmAccessContext {
-                slot,
                 inner: largest_accounts,
                 ..
             } = svm_locker
                 .get_token_largest_accounts(&remote_ctx, &mint)
                 .await?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: largest_accounts,
-            })
+            Ok(read.respond(largest_accounts))
         })
     }
 
@@ -633,23 +619,6 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
             Err(e) => return e.into(),
         };
 
-        let filter = match token_account_filter {
-            RpcTokenAccountsFilter::Mint(mint_str) => {
-                let mint = match verify_pubkey(&mint_str) {
-                    Ok(res) => res,
-                    Err(e) => return e.into(),
-                };
-                TokenAccountsFilter::Mint(mint)
-            }
-            RpcTokenAccountsFilter::ProgramId(program_id_str) => {
-                let program_id = match verify_pubkey(&program_id_str) {
-                    Ok(res) => res,
-                    Err(e) => return e.into(),
-                };
-                TokenAccountsFilter::ProgramId(program_id)
-            }
-        };
-
         let SurfnetRpcContext {
             svm_locker,
             remote_ctx,
@@ -659,8 +628,10 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
         };
 
         Box::pin(async move {
+            // The locker reads the value under its own guard after any fetch, so take the slot first.
+            let read = svm_locker.read_slot(config.commitment, config.min_context_slot)?;
+            let filter = verify_token_account_filter(token_account_filter)?;
             let SvmAccessContext {
-                slot,
                 inner: token_accounts,
                 ..
             } = svm_locker
@@ -672,10 +643,7 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
                 )
                 .await?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: token_accounts,
-            })
+            Ok(read.respond(token_accounts))
         })
     }
 
@@ -701,28 +669,19 @@ impl AccountsScan for SurfpoolAccountsScanRpc {
         };
 
         Box::pin(async move {
-            let filter = match token_account_filter {
-                RpcTokenAccountsFilter::Mint(mint_str) => {
-                    TokenAccountsFilter::Mint(verify_pubkey(&mint_str)?)
-                }
-                RpcTokenAccountsFilter::ProgramId(program_id_str) => {
-                    TokenAccountsFilter::ProgramId(verify_pubkey(&program_id_str)?)
-                }
-            };
+            let filter = verify_token_account_filter(token_account_filter)?;
 
+            // The locker reads the value under its own guard after any fetch, so take the slot first.
+            let read = svm_locker.read_slot(config.commitment, config.min_context_slot)?;
             let remote_ctx = remote_ctx.map(|(r, _)| r);
             let SvmAccessContext {
-                slot,
                 inner: keyed_accounts,
                 ..
             } = svm_locker
                 .get_token_accounts_by_delegate(&remote_ctx, delegate, &filter, &config)
                 .await?;
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: keyed_accounts,
-            })
+            Ok(read.respond(keyed_accounts))
         })
     }
 }
@@ -734,15 +693,17 @@ mod tests {
     use std::str::FromStr;
 
     use itertools::Itertools;
+    use jsonrpc_core::ErrorCode;
     use solana_account::Account;
     use solana_client::{
         rpc_config::{
-            RpcLargestAccountsConfig, RpcLargestAccountsFilter, RpcProgramAccountsConfig,
-            RpcSupplyConfig, RpcTokenAccountsFilter,
+            RpcAccountInfoConfig, RpcLargestAccountsConfig, RpcLargestAccountsFilter,
+            RpcProgramAccountsConfig, RpcSupplyConfig, RpcTokenAccountsFilter,
         },
-        rpc_filter::{Memcmp, RpcFilterType},
+        rpc_filter::{Memcmp, MemcmpEncodedBytes, RpcFilterType},
         rpc_response::OptionalContext,
     };
+    use solana_commitment_config::CommitmentConfig;
     use solana_program_pack::Pack;
     use solana_pubkey::Pubkey;
     use spl_token_interface::state::Account as TokenAccount;
@@ -905,6 +866,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_program_accounts_rejects_invalid_filters() {
+        let setup = TestSetup::new(SurfpoolAccountsScanRpc);
+        let owner = Pubkey::new_unique();
+        let bad_memcmp = |bytes: String| {
+            RpcFilterType::Memcmp(Memcmp::new(1, MemcmpEncodedBytes::Base58(bytes)))
+        };
+
+        for filters in [
+            vec![RpcFilterType::DataSize(3); 5],
+            vec![bad_memcmp("0OIl".to_string())],
+            vec![bad_memcmp("1".repeat(200))],
+        ] {
+            let err = setup
+                .rpc
+                .get_program_accounts(
+                    Some(setup.context.clone()),
+                    owner.to_string(),
+                    Some(RpcProgramAccountsConfig {
+                        filters: Some(filters.clone()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .expect_err(&format!("filters {filters:?} should be rejected"));
+            assert_eq!(err.code, ErrorCode::InvalidParams);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_program_accounts_token_account_state_filter() {
+        let setup = TestSetup::new(SurfpoolAccountsScanRpc);
+        let initialized = Pubkey::new_unique();
+        let uninitialized = Pubkey::new_unique();
+
+        let mut data = vec![0u8; TokenAccount::LEN];
+        TokenAccount {
+            mint: Pubkey::new_unique(),
+            owner: Pubkey::new_unique(),
+            amount: 1,
+            state: spl_token_interface::state::AccountState::Initialized,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut data);
+
+        setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            for (pubkey, data) in [
+                (initialized, data),
+                (uninitialized, vec![0u8; TokenAccount::LEN]),
+            ] {
+                svm_writer
+                    .set_account(
+                        &pubkey,
+                        Account {
+                            lamports: 1_000_000,
+                            data,
+                            owner: spl_token_interface::ID,
+                            executable: false,
+                            rent_epoch: 0,
+                        },
+                    )
+                    .unwrap();
+            }
+        });
+
+        let res = setup
+            .rpc
+            .get_program_accounts(
+                Some(setup.context.clone()),
+                spl_token_interface::ID.to_string(),
+                Some(RpcProgramAccountsConfig {
+                    filters: Some(vec![
+                        RpcFilterType::TokenAccountState,
+                        RpcFilterType::DataSize(TokenAccount::LEN as u64),
+                    ]),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("tokenAccountState filter should be supported");
+        let OptionalContext::NoContext(value) = res else {
+            panic!("Expected no context");
+        };
+        let pubkeys = value.iter().map(|a| a.pubkey.clone()).collect::<Vec<_>>();
+        assert_eq!(pubkeys, vec![initialized.to_string()]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1814,5 +1862,61 @@ mod tests {
             "Should find 1 token account for mint1"
         );
         assert_eq!(response.value[0].pubkey, token_account1.to_string());
+    }
+
+    /// A `minContextSlot` equal to the slot a read's commitment names is reached, and the read
+    /// answers for that slot. (Refusals are covered in `surfnet::remote`.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_answers_at_exactly_its_min_context_slot() {
+        let setup = TestSetup::new(SurfpoolAccountsScanRpc);
+        let confirmed = setup.context.svm_locker.get_latest_absolute_slot() - 1;
+        let token_program = RpcTokenAccountsFilter::ProgramId(spl_token_interface::ID.to_string());
+        let config = RpcAccountInfoConfig {
+            commitment: Some(CommitmentConfig::confirmed()),
+            min_context_slot: Some(confirmed),
+            ..Default::default()
+        };
+
+        let program_accounts = setup
+            .rpc
+            .get_program_accounts(
+                Some(setup.context.clone()),
+                spl_token_interface::ID.to_string(),
+                Some(RpcProgramAccountsConfig {
+                    account_config: config.clone(),
+                    with_context: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map(|accounts| match accounts {
+                OptionalContext::Context(response) => response.context.slot,
+                OptionalContext::NoContext(_) => panic!("withContext was requested"),
+            });
+        let by_owner = setup
+            .rpc
+            .get_token_accounts_by_owner(
+                Some(setup.context.clone()),
+                Pubkey::new_unique().to_string(),
+                token_program.clone(),
+                Some(config.clone()),
+            )
+            .await
+            .map(|response| response.context.slot);
+        let by_delegate = setup
+            .rpc
+            .get_token_accounts_by_delegate(
+                Some(setup.context.clone()),
+                Pubkey::new_unique().to_string(),
+                token_program,
+                Some(config),
+            )
+            .await
+            .map(|response| response.context.slot);
+
+        assert_eq!(
+            vec![program_accounts, by_owner, by_delegate],
+            vec![Ok(confirmed); 3]
+        );
     }
 }

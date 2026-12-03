@@ -49,7 +49,7 @@ serde_derive = { workspace = true }                                  # must matc
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 serde_yaml = "0.9"
-solana-account = { workspace = true }
+solana-account = { workspace = true, features = ["bincode"] }
 solana-account-decoder = { workspace = true }
 solana-address-lookup-table-interface = { workspace = true }
 solana-client = { workspace = true }
@@ -68,6 +68,7 @@ solana-keypair = { workspace = true }
 solana-loader-v3-interface = { workspace = true }
 solana-message = { workspace = true }
 solana-nonce = { workspace = true }
+solana-nonce-account = { workspace = true }
 solana-packet = { workspace = true }
 solana-program-option = { workspace = true }
 solana-program-pack = { workspace = true }
@@ -81,6 +82,7 @@ solana-signature = { workspace = true, features = ["rand"] }
 solana-signer = { workspace = true }
 solana-slot-hashes = { workspace = true }
 solana-system-interface = { workspace = true }
+solana-tls-utils = { workspace = true }
 solana-sysvar = { workspace = true }
 solana-sysvar-id = { workspace = true }
 solana-transaction = { workspace = true }
@@ -109,22 +111,26 @@ anchor-lang-idl = { workspace = true }
 txtx-addon-kit = { workspace = true }
 txtx-addon-network-svm-types = { workspace = true }
 txtx-addon-network-svm = { workspace = true }
-opentelemetry = { version = "0.28", default-features = false, features = ["metrics"], optional = true }
-opentelemetry_sdk = { version = "0.28", default-features = false, features = ["rt-tokio", "metrics"], optional = true }
-opentelemetry-prometheus = { version = "0.28", default-features = false, optional = true }
-prometheus = { version = "0.13", default-features = false, optional = true }
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["rt-tokio", "metrics"], optional = true }
+opentelemetry-prometheus = { version = "0.33", default-features = false, optional = true }
+prometheus = { version = "0.14", default-features = false, optional = true }
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"], optional = true }
+phoenix-rise-accounts = { workspace = true }
+quinn = { workspace = true }
 
 [dev-dependencies]
-ed25519-dalek = "1.0.1"
 libsecp256k1 = "0.7.2"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 test-case = { workspace = true }
 env_logger = "0.11"
 solana-ed25519-program = { workspace = true }
+solana-program-runtime = { workspace = true }
 solana-pubsub-client = { workspace = true }
 solana-secp256k1-program = { version = "3.0", default-features = false, features = ["bincode"] }
 solana-secp256r1-program = "3.0"
+solana-tpu-client-next = { workspace = true }
+tokio-util = { workspace = true }
 tempfile = { workspace = true }
 spl-token-metadata-interface = { workspace = true }
 
@@ -138,3 +144,6 @@ ignore_tests_ci = []
 integration-tests = []
 register-tracing = ["litesvm/register-tracing"]
 prometheus = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-prometheus", "dep:prometheus", "dep:axum"]
+
+[lints.clippy]
+disallowed_methods = "deny"

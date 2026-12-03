@@ -1,7 +1,37 @@
-use solana_clock::Clock;
+use solana_clock::{Clock, Slot};
 use solana_epoch_info::EpochInfo;
+use solana_epoch_schedule::EpochSchedule;
 
 use crate::types::{TimeTravelConfig, TimeTravelError};
+
+const MAX_SUPPORTED_TIMESTAMP_SECONDS: i64 = i64::MAX / 1_000;
+
+pub(crate) fn timestamp_seconds(timestamp_ms: u64) -> i64 {
+    (timestamp_ms / 1_000) as i64
+}
+
+/// The Clock sysvar at `slot` and `unix_timestamp`, filled in the way Agave's `Bank::update_clock`
+/// does: the epoch's start time carries over from `previous` while the epoch stays the same, and
+/// resets to `unix_timestamp` otherwise (a new epoch, or a warp with no previous Clock).
+pub fn clock_for_slot(
+    slot: Slot,
+    unix_timestamp: i64,
+    previous: Option<&Clock>,
+    epoch_schedule: &EpochSchedule,
+) -> Clock {
+    let epoch = epoch_schedule.get_epoch(slot);
+    let epoch_start_timestamp = match previous {
+        Some(previous) if previous.epoch == epoch => previous.epoch_start_timestamp,
+        _ => unix_timestamp,
+    };
+    Clock {
+        slot,
+        epoch_start_timestamp,
+        epoch,
+        leader_schedule_epoch: epoch_schedule.get_leader_schedule_epoch(slot),
+        unix_timestamp,
+    }
+}
 
 /// Time travel math functions for calculating clock updates based on different time travel configurations.
 ///
@@ -16,6 +46,7 @@ use crate::types::{TimeTravelConfig, TimeTravelError};
 /// * `current_updated_at` - The current timestamp in milliseconds
 /// * `slot_time` - The slot time in milliseconds
 /// * `epoch_info` - The current epoch information
+/// * `epoch_schedule` - The installed epoch schedule
 ///
 /// # Returns
 /// A `Result` containing either a new `Clock` object representing the target time state,
@@ -25,6 +56,7 @@ pub fn calculate_absolute_timestamp_clock(
     current_updated_at: u64,
     slot_time: u64,
     epoch_info: &EpochInfo,
+    epoch_schedule: &EpochSchedule,
 ) -> Result<Clock, TimeTravelError> {
     // Ensure the timestamp is in the future
     if timestamp_target < current_updated_at {
@@ -42,35 +74,19 @@ pub fn calculate_absolute_timestamp_clock(
         return Err(TimeTravelError::ZeroSlotsInEpoch);
     }
 
-    let time_jump_in_ms = timestamp_target - current_updated_at;
-    let time_jump_in_absolute_slots = time_jump_in_ms / slot_time;
-    let remaining_slots_for_current_epoch = epoch_info
-        .slots_in_epoch
-        .saturating_sub(epoch_info.slot_index);
-
-    let time_jump_in_epochs = if time_jump_in_absolute_slots >= remaining_slots_for_current_epoch {
-        (time_jump_in_absolute_slots - remaining_slots_for_current_epoch)
-            / epoch_info.slots_in_epoch
-    } else {
-        0
-    };
-
-    let time_jump_in_relative_slots = if time_jump_in_epochs == 0 {
-        epoch_info.slot_index + time_jump_in_absolute_slots
-    } else {
-        time_jump_in_absolute_slots - (time_jump_in_epochs * epoch_info.slots_in_epoch)
-    };
+    let slot = epoch_info
+        .absolute_slot
+        .saturating_add((timestamp_target - current_updated_at) / slot_time);
 
     // timestamp_target is in milliseconds, we need to convert it to seconds
-    let timestamp_target_seconds = timestamp_target / 1000;
+    let timestamp_target_seconds = timestamp_seconds(timestamp_target);
 
-    Ok(Clock {
-        slot: time_jump_in_relative_slots,
-        epoch_start_timestamp: timestamp_target_seconds as i64,
-        epoch: epoch_info.epoch + time_jump_in_epochs,
-        leader_schedule_epoch: 0,
-        unix_timestamp: timestamp_target_seconds as i64,
-    })
+    Ok(clock_for_slot(
+        slot,
+        timestamp_target_seconds,
+        None,
+        epoch_schedule,
+    ))
 }
 
 /// Calculates the new clock state when traveling to an absolute slot.
@@ -80,7 +96,7 @@ pub fn calculate_absolute_timestamp_clock(
 /// * `current_absolute_slot` - The current absolute slot number
 /// * `current_updated_at` - The current timestamp in milliseconds
 /// * `slot_time` - The slot time in milliseconds
-/// * `epoch_info` - The current epoch information
+/// * `epoch_schedule` - The installed epoch schedule
 ///
 /// # Returns
 /// A `Result` containing either a new `Clock` object representing the target slot state,
@@ -90,7 +106,7 @@ pub fn calculate_absolute_slot_clock(
     current_absolute_slot: u64,
     current_updated_at: u64,
     slot_time: u64,
-    epoch_info: &EpochInfo,
+    epoch_schedule: &EpochSchedule,
 ) -> Result<Clock, TimeTravelError> {
     // Ensure the slot is in the future
     if new_absolute_slot < current_absolute_slot {
@@ -101,21 +117,18 @@ pub fn calculate_absolute_slot_clock(
     }
 
     let time_jump_in_absolute_slots = new_absolute_slot - current_absolute_slot;
-    let time_jump_in_ms = time_jump_in_absolute_slots * slot_time;
-    let timestamp_target = current_updated_at + time_jump_in_ms;
-    let epoch = new_absolute_slot / epoch_info.slots_in_epoch;
-    let slot = new_absolute_slot - epoch * epoch_info.slots_in_epoch;
+    let time_jump_in_ms = time_jump_in_absolute_slots.saturating_mul(slot_time);
+    let timestamp_target = current_updated_at.saturating_add(time_jump_in_ms);
 
     // timestamp_target is in milliseconds, we need to convert it to seconds
-    let timestamp_target_seconds = timestamp_target / 1000;
+    let timestamp_target_seconds = timestamp_seconds(timestamp_target);
 
-    Ok(Clock {
-        slot,
-        epoch_start_timestamp: timestamp_target_seconds as i64,
-        epoch,
-        leader_schedule_epoch: 0,
-        unix_timestamp: timestamp_target_seconds as i64,
-    })
+    Ok(clock_for_slot(
+        new_absolute_slot,
+        timestamp_target_seconds,
+        None,
+        epoch_schedule,
+    ))
 }
 
 /// Calculates the new clock state when traveling to an absolute epoch.
@@ -126,7 +139,7 @@ pub fn calculate_absolute_slot_clock(
 /// * `current_absolute_slot` - The current absolute slot number
 /// * `current_updated_at` - The current timestamp in milliseconds
 /// * `slot_time` - The slot time in milliseconds
-/// * `epoch_info` - The current epoch information
+/// * `epoch_schedule` - The installed epoch schedule
 ///
 /// # Returns
 /// A `Result` containing either a new `Clock` object representing the target epoch state,
@@ -137,7 +150,7 @@ pub fn calculate_absolute_epoch_clock(
     current_absolute_slot: u64,
     current_updated_at: u64,
     slot_time: u64,
-    epoch_info: &EpochInfo,
+    epoch_schedule: &EpochSchedule,
 ) -> Result<Clock, TimeTravelError> {
     // Ensure the epoch is in the future
     if new_epoch < current_epoch {
@@ -147,21 +160,45 @@ pub fn calculate_absolute_epoch_clock(
         });
     }
 
-    let new_absolute_slot = new_epoch * epoch_info.slots_in_epoch;
+    // The first slot of the epoch, unless the chain is already past it: time travel never rewinds.
+    let new_absolute_slot = epoch_schedule
+        .get_first_slot_in_epoch(new_epoch)
+        .max(current_absolute_slot);
     let time_jump_in_absolute_slots = new_absolute_slot.saturating_sub(current_absolute_slot);
-    let time_jump_in_ms = time_jump_in_absolute_slots * slot_time;
-    let timestamp_target = current_updated_at + time_jump_in_ms;
+    let time_jump_in_ms = time_jump_in_absolute_slots.saturating_mul(slot_time);
+    let timestamp_target = current_updated_at.saturating_add(time_jump_in_ms);
 
     // timestamp_target is in milliseconds, we need to convert it to seconds
-    let timestamp_target_seconds = timestamp_target / 1000;
+    let timestamp_target_seconds = timestamp_seconds(timestamp_target);
 
-    Ok(Clock {
-        slot: 0,
-        epoch_start_timestamp: timestamp_target_seconds as i64,
-        epoch: new_epoch,
-        leader_schedule_epoch: 0,
-        unix_timestamp: timestamp_target_seconds as i64,
-    })
+    Ok(clock_for_slot(
+        new_absolute_slot,
+        timestamp_target_seconds,
+        None,
+        epoch_schedule,
+    ))
+}
+
+fn calculate_absolute_slot_at_clock(
+    slot: u64,
+    timestamp: u64,
+    current_absolute_slot: u64,
+    epoch_schedule: &EpochSchedule,
+) -> Result<Clock, TimeTravelError> {
+    if slot < current_absolute_slot {
+        return Err(TimeTravelError::PastSlot {
+            target: slot,
+            current: current_absolute_slot,
+        });
+    }
+
+    let timestamp_seconds = timestamp_seconds(timestamp);
+    Ok(clock_for_slot(
+        slot,
+        timestamp_seconds,
+        None,
+        epoch_schedule,
+    ))
 }
 
 /// Calculates the new clock state based on a time travel configuration.
@@ -171,6 +208,7 @@ pub fn calculate_absolute_epoch_clock(
 /// * `current_updated_at` - The current timestamp in milliseconds
 /// * `slot_time` - The slot time in milliseconds
 /// * `epoch_info` - The current epoch information
+/// * `epoch_schedule` - The installed epoch schedule
 ///
 /// # Returns
 /// A `Result` containing either a new `Clock` object representing the target state,
@@ -180,14 +218,16 @@ pub fn calculate_time_travel_clock(
     current_updated_at: u64,
     slot_time: u64,
     epoch_info: &EpochInfo,
+    epoch_schedule: &EpochSchedule,
 ) -> Result<Clock, TimeTravelError> {
-    match config {
+    let mut clock = match config {
         TimeTravelConfig::AbsoluteTimestamp(timestamp_target) => {
             calculate_absolute_timestamp_clock(
                 *timestamp_target,
                 current_updated_at,
                 slot_time,
                 epoch_info,
+                epoch_schedule,
             )
         }
         TimeTravelConfig::AbsoluteSlot(new_absolute_slot) => calculate_absolute_slot_clock(
@@ -195,7 +235,13 @@ pub fn calculate_time_travel_clock(
             epoch_info.absolute_slot,
             current_updated_at,
             slot_time,
-            epoch_info,
+            epoch_schedule,
+        ),
+        TimeTravelConfig::AbsoluteSlotAt { slot, timestamp } => calculate_absolute_slot_at_clock(
+            *slot,
+            *timestamp,
+            epoch_info.absolute_slot,
+            epoch_schedule,
         ),
         TimeTravelConfig::AbsoluteEpoch(new_epoch) => calculate_absolute_epoch_clock(
             *new_epoch,
@@ -203,9 +249,19 @@ pub fn calculate_time_travel_clock(
             epoch_info.absolute_slot,
             current_updated_at,
             slot_time,
-            epoch_info,
+            epoch_schedule,
         ),
+    }?;
+
+    if clock.slot == Slot::MAX {
+        return Err(TimeTravelError::LargestSlot);
     }
+
+    clock.unix_timestamp = clock.unix_timestamp.min(MAX_SUPPORTED_TIMESTAMP_SECONDS);
+    clock.epoch_start_timestamp = clock
+        .epoch_start_timestamp
+        .min(MAX_SUPPORTED_TIMESTAMP_SECONDS);
+    Ok(clock)
 }
 
 #[cfg(test)]
@@ -213,6 +269,10 @@ mod tests {
     use solana_epoch_info::EpochInfo;
 
     use super::*;
+
+    fn schedule() -> EpochSchedule {
+        EpochSchedule::without_warmup()
+    }
 
     fn create_test_epoch_info(epoch: u64, slot_index: u64, absolute_slot: u64) -> EpochInfo {
         EpochInfo {
@@ -232,14 +292,37 @@ mod tests {
         let slot_time = 400; // 400ms per slot
         let target_time = current_time + 1_000_000; // 1 second later
 
-        let clock =
-            calculate_absolute_timestamp_clock(target_time, current_time, slot_time, &epoch_info)
-                .unwrap();
+        let clock = calculate_absolute_timestamp_clock(
+            target_time,
+            current_time,
+            slot_time,
+            &epoch_info,
+            &schedule(),
+        )
+        .unwrap();
 
         assert_eq!(clock.unix_timestamp, target_time as i64 / 1_000);
         assert_eq!(clock.epoch_start_timestamp, target_time as i64 / 1_000);
         assert_eq!(clock.epoch, 1); // Should stay in same epoch
-        assert_eq!(clock.slot, 1000 + (1_000_000 / 400)); // Should advance by time difference
+        assert_eq!(clock.slot, 433_000 + (1_000_000 / 400)); // Should advance by time difference
+    }
+
+    #[test]
+    fn time_travel_rejects_the_largest_slot() {
+        let epoch_info = create_test_epoch_info(1, 1000, 433_000);
+
+        for config in [
+            TimeTravelConfig::AbsoluteSlot(u64::MAX),
+            TimeTravelConfig::AbsoluteSlotAt {
+                slot: u64::MAX,
+                timestamp: 5_000,
+            },
+        ] {
+            let result =
+                calculate_time_travel_clock(&config, 1_000_000_000, 400, &epoch_info, &schedule());
+
+            assert!(matches!(result, Err(TimeTravelError::LargestSlot)));
+        }
     }
 
     #[test]
@@ -249,16 +332,21 @@ mod tests {
         let slot_time = 400;
         let target_time = current_time + 10_000_000; // 10 seconds later
 
-        let clock =
-            calculate_absolute_timestamp_clock(target_time, current_time, slot_time, &epoch_info)
-                .unwrap();
+        let clock = calculate_absolute_timestamp_clock(
+            target_time,
+            current_time,
+            slot_time,
+            &epoch_info,
+            &schedule(),
+        )
+        .unwrap();
 
         assert_eq!(clock.unix_timestamp, target_time as i64 / 1000);
         assert_eq!(clock.epoch_start_timestamp, target_time as i64 / 1000);
-        // With 10 seconds and 400ms slot time, we advance 25,000 slots
-        // Starting from slot 431,000 in epoch 1, we should stay in epoch 1
-        // since 431,000 + 25,000 = 456,000 < 864,000 (end of epoch 1)
-        assert_eq!(clock.epoch, 1); // Should stay in same epoch
+        // With 10 seconds and 400ms slot time, we advance 25,000 slots, from slot 863,000 to
+        // 888,000, past the first slot of epoch 2 (864,000)
+        assert_eq!(clock.slot, 888_000);
+        assert_eq!(clock.epoch, 2);
     }
 
     #[test]
@@ -268,8 +356,13 @@ mod tests {
         let slot_time = 400;
         let target_time = current_time - 1_000_000; // 1 second earlier
 
-        let result =
-            calculate_absolute_timestamp_clock(target_time, current_time, slot_time, &epoch_info);
+        let result = calculate_absolute_timestamp_clock(
+            target_time,
+            current_time,
+            slot_time,
+            &epoch_info,
+            &schedule(),
+        );
         assert!(result.is_err());
         assert!(
             matches!(result.unwrap_err(), TimeTravelError::PastTimestamp { target, current } if target == target_time && current == current_time)
@@ -288,15 +381,44 @@ mod tests {
             epoch_info.absolute_slot,
             current_time,
             slot_time,
-            &epoch_info,
+            &schedule(),
         )
         .unwrap();
 
-        assert_eq!(clock.slot, target_slot % epoch_info.slots_in_epoch);
+        assert_eq!(clock.slot, target_slot);
         assert_eq!(clock.epoch, target_slot / epoch_info.slots_in_epoch);
         assert_eq!(
             clock.unix_timestamp,
             (current_time + (target_slot - epoch_info.absolute_slot) * slot_time) as i64 / 1_000
+        );
+    }
+
+    #[test]
+    fn time_travel_caps_timestamps_and_keeps_absolute_slot_at_explicit() {
+        let epoch_info = create_test_epoch_info(1, 1000, 433_000);
+        let result = calculate_time_travel_clock(
+            &TimeTravelConfig::AbsoluteSlotAt {
+                slot: 434_000,
+                timestamp: u64::MAX,
+            },
+            1_000_000_000,
+            400,
+            &epoch_info,
+            &schedule(),
+        )
+        .unwrap();
+
+        assert_eq!(result.slot, 434_000);
+        assert_eq!(result.unix_timestamp, i64::MAX / 1_000);
+        assert_eq!(result.epoch_start_timestamp, i64::MAX / 1_000);
+    }
+
+    #[test]
+    fn timestamp_conversion_stays_positive_after_signed_millisecond_range() {
+        let timestamp_ms = i64::MAX as u64 + 1_200;
+        assert_eq!(
+            timestamp_seconds(timestamp_ms),
+            (timestamp_ms / 1_000) as i64
         );
     }
 
@@ -312,11 +434,11 @@ mod tests {
             epoch_info.absolute_slot,
             current_time,
             slot_time,
-            &epoch_info,
+            &schedule(),
         )
         .unwrap();
 
-        assert_eq!(clock.slot, 0); // First slot of new epoch
+        assert_eq!(clock.slot, 864_000); // First slot of new epoch
         assert_eq!(clock.epoch, 2); // New epoch
         assert_eq!(
             clock.unix_timestamp,
@@ -336,7 +458,7 @@ mod tests {
             epoch_info.absolute_slot,
             current_time,
             slot_time,
-            &epoch_info,
+            &schedule(),
         );
         assert!(result.is_err());
         assert!(
@@ -357,11 +479,11 @@ mod tests {
             epoch_info.absolute_slot,
             current_time,
             slot_time,
-            &epoch_info,
+            &schedule(),
         )
         .unwrap();
 
-        assert_eq!(clock.slot, 0); // Always start at slot 0 of new epoch
+        assert_eq!(clock.slot, target_epoch * epoch_info.slots_in_epoch); // First slot of the epoch
         assert_eq!(clock.epoch, target_epoch);
         assert_eq!(
             clock.unix_timestamp,
@@ -370,6 +492,22 @@ mod tests {
                 as i64
                 / 1_000
         );
+    }
+
+    #[test]
+    fn time_travel_caps_next_slot_timestamp_after_arithmetic_saturates() {
+        let epoch_info = create_test_epoch_info(1, 1000, 433_000);
+        let result = calculate_time_travel_clock(
+            &TimeTravelConfig::AbsoluteEpoch(2),
+            u64::MAX - 10,
+            250,
+            &epoch_info,
+            &schedule(),
+        )
+        .unwrap();
+
+        assert_eq!(result.slot, 864_000);
+        assert_eq!(result.unix_timestamp, i64::MAX / 1_000);
     }
 
     #[test]
@@ -385,11 +523,11 @@ mod tests {
             epoch_info.absolute_slot,
             current_time,
             slot_time,
-            &epoch_info,
+            &schedule(),
         )
         .unwrap();
 
-        assert_eq!(clock.slot, 0);
+        assert_eq!(clock.slot, 433_000); // Already past the epoch's first slot: stay, don't rewind
         assert_eq!(clock.epoch, 1);
         // When staying in the same epoch, no time should advance
         assert_eq!(clock.unix_timestamp, current_time as i64 / 1_000);
@@ -408,7 +546,7 @@ mod tests {
             epoch_info.absolute_slot,
             current_time,
             slot_time,
-            &epoch_info,
+            &schedule(),
         );
         assert!(result.is_err());
         assert!(matches!(
@@ -428,7 +566,8 @@ mod tests {
         let config = TimeTravelConfig::AbsoluteTimestamp(current_time + 1_000_000);
 
         let clock =
-            calculate_time_travel_clock(&config, current_time, slot_time, &epoch_info).unwrap();
+            calculate_time_travel_clock(&config, current_time, slot_time, &epoch_info, &schedule())
+                .unwrap();
 
         assert_eq!(
             clock.unix_timestamp,
@@ -445,9 +584,10 @@ mod tests {
         let config = TimeTravelConfig::AbsoluteSlot(500_000);
 
         let clock =
-            calculate_time_travel_clock(&config, current_time, slot_time, &epoch_info).unwrap();
+            calculate_time_travel_clock(&config, current_time, slot_time, &epoch_info, &schedule())
+                .unwrap();
 
-        assert_eq!(clock.slot, 500_000 % epoch_info.slots_in_epoch);
+        assert_eq!(clock.slot, 500_000);
         assert_eq!(clock.epoch, 500_000 / epoch_info.slots_in_epoch);
     }
 
@@ -459,9 +599,10 @@ mod tests {
         let config = TimeTravelConfig::AbsoluteEpoch(5);
 
         let clock =
-            calculate_time_travel_clock(&config, current_time, slot_time, &epoch_info).unwrap();
+            calculate_time_travel_clock(&config, current_time, slot_time, &epoch_info, &schedule())
+                .unwrap();
 
-        assert_eq!(clock.slot, 0);
+        assert_eq!(clock.slot, 5 * 432_000); // First slot of epoch 5
         assert_eq!(clock.epoch, 5);
     }
 
@@ -473,8 +614,13 @@ mod tests {
         let target_time = current_time + 1_000_000;
 
         // This should return an error due to division by zero
-        let result =
-            calculate_absolute_timestamp_clock(target_time, current_time, slot_time, &epoch_info);
+        let result = calculate_absolute_timestamp_clock(
+            target_time,
+            current_time,
+            slot_time,
+            &epoch_info,
+            &schedule(),
+        );
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), TimeTravelError::ZeroSlotTime));
     }
@@ -486,12 +632,27 @@ mod tests {
         let slot_time = 400;
         let target_time = current_time + 1_000_000_000_000; // Very large jump
 
-        let clock =
-            calculate_absolute_timestamp_clock(target_time, current_time, slot_time, &epoch_info)
-                .unwrap();
+        let clock = calculate_absolute_timestamp_clock(
+            target_time,
+            current_time,
+            slot_time,
+            &epoch_info,
+            &schedule(),
+        )
+        .unwrap();
 
         assert_eq!(clock.unix_timestamp, target_time as i64 / 1_000);
         assert!(clock.epoch > 1); // Should advance many epochs
+
+        // A slot whose extrapolated time overflows still lands at the time asked for.
+        let config = TimeTravelConfig::AbsoluteSlotAt {
+            slot: u64::MAX - 1,
+            timestamp: 5_000,
+        };
+        let clock =
+            calculate_time_travel_clock(&config, current_time, slot_time, &epoch_info, &schedule())
+                .unwrap();
+        assert_eq!((clock.slot, clock.unix_timestamp), (u64::MAX - 1, 5));
     }
 
     #[test]
@@ -501,11 +662,49 @@ mod tests {
         let slot_time = 400;
         let target_time = current_time + slot_time; // Exactly one slot later
 
-        let clock =
-            calculate_absolute_timestamp_clock(target_time, current_time, slot_time, &epoch_info)
-                .unwrap();
+        let clock = calculate_absolute_timestamp_clock(
+            target_time,
+            current_time,
+            slot_time,
+            &epoch_info,
+            &schedule(),
+        )
+        .unwrap();
 
-        assert_eq!(clock.slot, 432_000); // Should advance by one slot: 431_999 + 1
-        assert_eq!(clock.epoch, 1); // Should stay in same epoch since 432_000 < 864_000
+        assert_eq!(clock.slot, 864_000); // One slot past 863_999, the first slot of epoch 2
+        assert_eq!(clock.epoch, 2);
+    }
+
+    /// Under a warmup schedule the first epochs are 32, 64 and 128 slots long, and every kind of
+    /// time travel follows the schedule rather than a fixed epoch length, leader schedule epoch
+    /// included.
+    #[test]
+    fn test_time_travel_follows_a_warmup_schedule() {
+        let schedule = EpochSchedule::custom(432_000, 432_000, true);
+        let epoch_info = create_test_epoch_info(0, 0, 0);
+        let current_time = 1_000_000_000;
+        let slot_time = 400;
+        let travel = |config| {
+            let clock = calculate_time_travel_clock(
+                &config,
+                current_time,
+                slot_time,
+                &epoch_info,
+                &schedule,
+            )
+            .unwrap();
+            (clock.slot, clock.epoch, clock.leader_schedule_epoch)
+        };
+
+        assert_eq!(
+            [
+                travel(TimeTravelConfig::AbsoluteEpoch(3)),
+                travel(TimeTravelConfig::AbsoluteSlot(100)),
+                travel(TimeTravelConfig::AbsoluteTimestamp(
+                    current_time + 100 * slot_time
+                )),
+            ],
+            [(224, 3, 4), (100, 2, 3), (100, 2, 3)]
+        );
     }
 }

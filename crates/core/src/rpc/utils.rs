@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::any::type_name;
 
 use base64::prelude::*;
@@ -8,21 +6,20 @@ use litesvm::types::TransactionMetadata;
 use solana_client::{
     rpc_config::{RpcTokenAccountsFilter, RpcTransactionConfig},
     rpc_filter::RpcFilterType,
-    rpc_request::{MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT, TokenAccountsFilter},
+    rpc_request::{
+        MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT, MAX_GET_PROGRAM_ACCOUNT_FILTERS,
+        TokenAccountsFilter,
+    },
 };
 use solana_commitment_config::CommitmentConfig;
-use solana_hash::Hash;
-use solana_message::{
-    AccountKeys, VersionedMessage,
-    v1::{MAX_TRANSACTION_SIZE, V1_PREFIX},
-};
+use solana_message::v1::{MAX_TRANSACTION_SIZE, V1_PREFIX};
 use solana_packet::PACKET_DATA_SIZE;
 use solana_pubkey::{ParsePubkeyError, Pubkey};
 use solana_signature::Signature;
-use solana_transaction_status::{
-    InnerInstruction, InnerInstructions, TransactionBinaryEncoding, UiInnerInstructions,
-    UiTransactionEncoding, parse_ui_inner_instructions,
+use solana_transaction::versioned::{
+    VersionedTransaction, sanitized::SanitizedVersionedTransaction,
 };
+use solana_transaction_status::{TransactionBinaryEncoding, UiTransactionEncoding};
 
 use crate::error::{SurfpoolError, SurfpoolResult};
 
@@ -36,18 +33,31 @@ pub fn convert_transaction_metadata_from_canonical(
         compute_units_consumed: transaction_metadata.compute_units_consumed,
         return_data: transaction_metadata.return_data.clone(),
         fee: transaction_metadata.fee,
+        loaded_accounts_data_size: transaction_metadata.loaded_accounts_data_size,
     }
 }
 
-fn optimize_filters(filters: &mut [RpcFilterType]) {
+pub(crate) fn optimize_filters(filters: &mut [RpcFilterType]) {
     filters.iter_mut().for_each(|filter_type| {
-        if let RpcFilterType::Memcmp(compare) = filter_type {
-            if let Err(err) = compare.convert_to_raw_bytes() {
-                // All filters should have been previously verified
-                warn!("Invalid filter: bytes could not be decoded, {err}");
-            }
+        if let RpcFilterType::Memcmp(compare) = filter_type
+            && let Err(err) = compare.convert_to_raw_bytes()
+        {
+            // All filters should have been previously verified
+            warn!("Invalid filter: bytes could not be decoded, {err}");
         }
     })
+}
+
+pub(crate) fn verify_filters(filters: &[RpcFilterType]) -> Result<()> {
+    if filters.len() > MAX_GET_PROGRAM_ACCOUNT_FILTERS {
+        return Err(Error::invalid_params(format!(
+            "Too many filters provided; max {MAX_GET_PROGRAM_ACCOUNT_FILTERS}"
+        )));
+    }
+    for filter in filters {
+        verify_filter(filter)?;
+    }
+    Ok(())
 }
 
 fn verify_filter(input: &RpcFilterType) -> Result<()> {
@@ -73,19 +83,13 @@ pub fn verify_pubkeys(input: &[String]) -> SurfpoolResult<Vec<Pubkey>> {
         .collect::<SurfpoolResult<Vec<_>>>()
 }
 
-fn verify_hash(input: &str) -> Result<Hash> {
-    input
-        .parse()
-        .map_err(|e| Error::invalid_params(format!("Invalid param: {e:?}")))
-}
-
 fn verify_signature(input: &str) -> Result<Signature> {
     input
         .parse()
         .map_err(|e| Error::invalid_params(format!("Invalid param: {e:?}")))
 }
 
-fn verify_token_account_filter(
+pub(crate) fn verify_token_account_filter(
     token_account_filter: RpcTokenAccountsFilter,
 ) -> Result<TokenAccountsFilter> {
     match token_account_filter {
@@ -100,7 +104,7 @@ fn verify_token_account_filter(
     }
 }
 
-fn verify_and_parse_signatures_for_address_params(
+pub(crate) fn verify_and_parse_signatures_for_address_params(
     address: String,
     before: Option<String>,
     until: Option<String>,
@@ -127,7 +131,8 @@ const MAX_BASE64_SIZE: usize = 5464; // Golden, bump if MAX_TRANSACTION_SIZE cha
 /// Highest transaction version supported by this Surfpool release.
 pub const MAX_SUPPORTED_TRANSACTION_VERSION: u8 = 1;
 
-fn wire_size_limit(wire_output: &[u8]) -> usize {
+/// The largest wire size allowed for a transaction of the version `wire_output` starts with.
+pub(crate) fn wire_size_limit(wire_output: &[u8]) -> usize {
     // V1 messages and transactions both start with the V1 message prefix. Legacy and V0
     // transactions start with their short-vec signature count instead.
     if wire_output.first().copied() == Some(V1_PREFIX) {
@@ -195,64 +200,48 @@ where
 }
 
 /// Decode the RPC `data` parameter of `sendTransaction` and
-/// `simulateTransaction` into a `solana_transaction::VersionedTransaction`.
+/// `simulateTransaction` with [`decode_transaction`].
 ///
 /// Both methods accept a `UiTransactionEncoding` on their config that defaults
-/// to `Base58`, map it to the internal `TransactionBinaryEncoding`, and feed
-/// the result into `decode_and_deserialize`. The mapping can fail (the RPC
-/// only accepts base58 and base64), which is reported back as an
-/// `Error::invalid_params` listing the supported encodings.
+/// to `Base58` and map it to the internal `TransactionBinaryEncoding`. The
+/// mapping can fail (the RPC only accepts base58 and base64), which is reported
+/// back as an `Error::invalid_params` listing the supported encodings.
 pub fn decode_rpc_versioned_transaction(
     data: String,
     encoding: Option<UiTransactionEncoding>,
-) -> Result<solana_transaction::versioned::VersionedTransaction> {
+) -> Result<SanitizedVersionedTransaction> {
     let tx_encoding = encoding.unwrap_or(UiTransactionEncoding::Base58);
     let binary_encoding = tx_encoding.into_binary_encoding().ok_or_else(|| {
         Error::invalid_params(format!(
             "unsupported encoding: {tx_encoding}. Supported encodings: base58, base64"
         ))
     })?;
-    let (_, unsanitized_tx) = decode_and_deserialize::<
-        solana_transaction::versioned::VersionedTransaction,
-    >(data, binary_encoding)?;
-    Ok(unsanitized_tx)
+    decode_transaction(data, binary_encoding)
 }
 
-pub fn transform_tx_metadata_to_ui_accounts(
-    meta: TransactionMetadata,
-    message: &VersionedMessage,
-    loaded_addresses: Option<&solana_message::v0::LoadedAddresses>,
-) -> Vec<UiInnerInstructions> {
-    // Create AccountKeys from the transaction message with loaded addresses from ALTs
-    let account_keys = AccountKeys::new(message.static_account_keys(), loaded_addresses);
+/// Decode a transaction sent to an RPC method and sanitize it, refusing one
+/// whose signatures, header and account indexes don't add up with the error
+/// Agave's `sanitize_transaction` returns.
+pub fn decode_transaction(
+    encoded: String,
+    encoding: TransactionBinaryEncoding,
+) -> Result<SanitizedVersionedTransaction> {
+    let (_, tx) = decode_and_deserialize::<VersionedTransaction>(encoded, encoding)?;
+    SanitizedVersionedTransaction::try_new(tx).map_err(|e| {
+        Error::invalid_params(format!(
+            "invalid transaction: {}",
+            solana_transaction_error::TransactionError::from(e)
+        ))
+    })
+}
 
-    meta.inner_instructions
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, ixs)| {
-            let instructions: Vec<InnerInstruction> = ixs
-                .iter()
-                .map(|ix| InnerInstruction {
-                    instruction: ix.instruction.clone(),
-                    stack_height: Some(ix.stack_height as u32),
-                })
-                .collect();
-            if instructions.is_empty() {
-                None
-            } else {
-                // Create InnerInstructions and then parse it into UiInnerInstructions
-                // This will properly convert CompiledInstruction to UiInstruction format
-                let inner_instructions = InnerInstructions {
-                    index: i as u8,
-                    instructions,
-                };
-                Some(parse_ui_inner_instructions(
-                    inner_instructions,
-                    &account_keys,
-                ))
-            }
-        })
-        .collect()
+/// The transaction behind a sanitized one, without a copy.
+pub fn into_versioned_transaction(tx: SanitizedVersionedTransaction) -> VersionedTransaction {
+    let (signatures, message) = tx.destruct();
+    VersionedTransaction {
+        signatures,
+        message: message.message,
+    }
 }
 
 /// Substrings that, when present in a lowercased error message, indicate the
@@ -304,10 +293,11 @@ pub fn adjust_default_transaction_config(config: &mut RpcTransactionConfig) {
 
 #[cfg(test)]
 mod tests {
+    use solana_hash::Hash;
     use solana_keypair::Keypair;
     use solana_message::{
-        MESSAGE_VERSION_PREFIX, MessageHeader, compiled_instruction::CompiledInstruction, legacy,
-        v0, v1,
+        MESSAGE_VERSION_PREFIX, MessageHeader, VersionedMessage,
+        compiled_instruction::CompiledInstruction, legacy, v0, v1,
     };
     use solana_signer::Signer;
     use solana_transaction::versioned::VersionedTransaction;

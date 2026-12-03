@@ -2,24 +2,24 @@ use jsonrpc_core::{BoxFuture, Result};
 use jsonrpc_derive::rpc;
 use solana_account_decoder::{
     UiAccount,
-    parse_account_data::SplTokenAdditionalDataV2,
-    parse_token::{TokenAccountType, UiTokenAmount, parse_token_v3, real_number_string_trimmed},
+    parse_token::{UiTokenAmount, token_amount_to_ui_amount_v3},
 };
-use solana_client::{
-    rpc_config::RpcAccountInfoConfig,
-    rpc_response::{RpcBlockCommitment, RpcResponseContext},
-};
-use solana_clock::Slot;
+use solana_client::{rpc_config::RpcAccountInfoConfig, rpc_response::RpcBlockCommitment};
+use solana_clock::{Clock, Slot};
 use solana_commitment_config::CommitmentConfig;
 use solana_rpc_client_api::response::Response as RpcResponse;
 use solana_runtime::commitment::BlockCommitmentArray;
+use spl_token_2022_interface::extension::StateWithExtensions;
 
 use super::{RunloopContext, SurfnetRpcContext};
 use crate::{
     error::{SurfpoolError, SurfpoolResult},
     rpc::{State, utils::verify_pubkey},
-    surfnet::locker::{SvmAccessContext, is_supported_token_program},
-    types::{MintAccount, TokenAccount},
+    surfnet::{
+        locker::{SvmAccessContext, is_supported_token_program},
+        svm::spl_token_additional_data,
+    },
+    types::TokenAccount,
 };
 
 #[rpc]
@@ -105,9 +105,9 @@ pub trait AccountsData {
     /// - `block`: The target slot (block) to query.
     ///
     /// ## Returns
-    /// A [`RpcBlockCommitment`] containing a [`BlockCommitmentArray`], which is an array of 32
-    /// integers representing the number of votes at each lockout level for that block. Each index
-    /// corresponds to a lockout level (i.e., confidence in finality).
+    /// A [`RpcBlockCommitment`] whose `commitment` would be a [`BlockCommitmentArray`] of the
+    /// stake voted at each lockout level. The surfnet has no votes, so, like an Agave validator
+    /// running Alpenglow, it returns `null` commitment and zero total stake for every slot.
     ///
     /// ## Example Request (JSON-RPC)
     /// ```json
@@ -124,16 +124,12 @@ pub trait AccountsData {
     /// {
     ///   "jsonrpc": "2.0",
     ///   "result": {
-    ///     "commitment": [0, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    ///     "totalStake": 100000000
+    ///     "commitment": null,
+    ///     "totalStake": 0
     ///   },
     ///   "id": 1
     /// }
     /// ```
-    ///
-    /// ## Errors
-    /// - If the slot is not found in the current bank or has been purged, this call may return an error.
-    /// - May fail if the RPC node is lagging behind or doesn't have voting history for the slot.
     ///
     /// ## See also
     /// - [`BlockCommitmentArray`]: An array representing votes by lockout level
@@ -373,8 +369,9 @@ impl AccountsData for SurfpoolAccountsDataRpc {
         };
 
         Box::pin(async move {
+            // The locker reads the value under its own guard after any fetch, so take the slot first.
+            let read = svm_locker.read_slot(config.commitment, config.min_context_slot)?;
             let SvmAccessContext {
-                slot,
                 inner: account_update,
                 ..
             } = svm_locker.get_account(&remote_ctx, &pubkey, None).await?;
@@ -400,10 +397,7 @@ impl AccountsData for SurfpoolAccountsDataRpc {
                 None
             };
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: ui_account,
-            })
+            Ok(read.respond(ui_account))
         })
     }
 
@@ -435,8 +429,9 @@ impl AccountsData for SurfpoolAccountsDataRpc {
         let rpc_start = std::time::Instant::now();
 
         Box::pin(async move {
+            // The locker reads the value under its own guard after any fetch, so take the slot first.
+            let read = svm_locker.read_slot(config.commitment, config.min_context_slot)?;
             let SvmAccessContext {
-                slot,
                 inner: account_updates,
                 ..
             } = svm_locker
@@ -472,10 +467,7 @@ impl AccountsData for SurfpoolAccountsDataRpc {
                 }
             }
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: ui_accounts,
-            })
+            Ok(read.respond(ui_accounts))
         })
     }
 
@@ -484,29 +476,15 @@ impl AccountsData for SurfpoolAccountsDataRpc {
         meta: Self::Metadata,
         block: Slot,
     ) -> Result<RpcBlockCommitment<BlockCommitmentArray>> {
-        // get the info we need and free up lock before validation
-        let (current_slot, block_exists) = meta
-            .with_svm_reader(|svm_reader| {
-                svm_reader
-                    .blocks
-                    .contains_key(&block)
-                    .map_err(SurfpoolError::from)
-                    .map(|exists| (svm_reader.get_latest_absolute_slot(), exists))
-            })
-            .map_err(Into::<jsonrpc_core::Error>::into)??;
-
-        // block is valid if it exists in our block history or it's not too far in the future
-        if !block_exists && block > current_slot {
-            return Err(jsonrpc_core::Error::invalid_params(format!(
-                "Block {} not found",
-                block
-            )));
+        // Agave answers null rather than an error, so only warn about a likely mistake.
+        if let Ok(svm_locker) = meta.get_svm_locker() {
+            let tip = svm_locker.get_latest_absolute_slot();
+            if block > tip {
+                log::warn!("getBlockCommitment: slot {block} is ahead of the chain tip ({tip})");
+            }
         }
-
-        let commitment_array = [0u64; 32];
-
         Ok(RpcBlockCommitment {
-            commitment: Some(commitment_array),
+            commitment: None,
             total_stake: 0,
         })
     }
@@ -535,6 +513,8 @@ impl AccountsData for SurfpoolAccountsDataRpc {
         };
 
         Box::pin(async move {
+            // The locker reads the value under its own guard after any fetch, so take the slot first.
+            let read = svm_locker.read_slot(commitment, None)?;
             let token_account_result = svm_locker
                 .get_account(&remote_ctx, &pubkey, None)
                 .await?
@@ -542,7 +522,7 @@ impl AccountsData for SurfpoolAccountsDataRpc {
 
             let token_account = token_account_result.map_account()?;
 
-            let (mint_pubkey, _amount) = if is_supported_token_program(&token_account.owner) {
+            let (mint_pubkey, amount) = if is_supported_token_program(&token_account.owner) {
                 let unpacked_token_account = TokenAccount::unpack(&token_account.data)?;
                 (
                     unpacked_token_account.mint(),
@@ -558,7 +538,6 @@ impl AccountsData for SurfpoolAccountsDataRpc {
             };
 
             let SvmAccessContext {
-                slot,
                 inner: mint_account_result,
                 ..
             } = svm_locker
@@ -567,35 +546,24 @@ impl AccountsData for SurfpoolAccountsDataRpc {
 
             let mint_account = mint_account_result.map_account()?;
 
-            let token_decimals = if is_supported_token_program(&mint_account.owner) {
-                let unpacked_mint_account = MintAccount::unpack(&mint_account.data)?;
-                unpacked_mint_account.decimals()
-            } else {
+            if !is_supported_token_program(&mint_account.owner) {
                 return Err(SurfpoolError::invalid_account_data(
                     mint_pubkey,
                     "Mint account is not owned by Token or Token-2022 program",
                     None::<String>,
                 )
                 .into());
-            };
-
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: {
-                    parse_token_v3(
-                        &token_account.data,
-                        Some(&SplTokenAdditionalDataV2 {
-                            decimals: token_decimals,
-                            ..Default::default()
-                        }),
+            }
+            let mint_data = svm_locker
+                .with_svm_reader(|svm| {
+                    spl_token_additional_data(
+                        &mint_account.data,
+                        svm.inner.get_sysvar::<Clock>().unix_timestamp,
                     )
-                    .ok()
-                    .and_then(|t| match t {
-                        TokenAccountType::Account(account) => Some(account.token_amount),
-                        _ => None,
-                    })
-                },
-            })
+                })
+                .ok_or_else(SurfpoolError::unpack_mint_account)?;
+
+            Ok(read.respond(Some(token_amount_to_ui_amount_v3(amount, &mint_data))))
         })
     }
 
@@ -619,8 +587,9 @@ impl AccountsData for SurfpoolAccountsDataRpc {
         };
 
         Box::pin(async move {
+            // The locker reads the value under its own guard after any fetch, so take the slot first.
+            let read = svm_locker.read_slot(commitment, None)?;
             let SvmAccessContext {
-                slot,
                 inner: mint_account_result,
                 ..
             } = svm_locker
@@ -638,50 +607,22 @@ impl AccountsData for SurfpoolAccountsDataRpc {
                 .into());
             }
 
-            let mint_data = MintAccount::unpack(&mint_account.data)?;
-
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value: {
-                    parse_token_v3(
+            let supply = StateWithExtensions::<spl_token_2022_interface::state::Mint>::unpack(
+                &mint_account.data,
+            )
+            .map_err(|_| SurfpoolError::unpack_mint_account())?
+            .base
+            .supply;
+            let mint_data = svm_locker
+                .with_svm_reader(|svm| {
+                    spl_token_additional_data(
                         &mint_account.data,
-                        Some(&SplTokenAdditionalDataV2 {
-                            decimals: mint_data.decimals(),
-                            ..Default::default()
-                        }),
+                        svm.inner.get_sysvar::<Clock>().unix_timestamp,
                     )
-                    .ok()
-                    .and_then(|t| match t {
-                        TokenAccountType::Mint(mint) => {
-                            let supply_u64 = mint.supply.parse::<u64>().unwrap_or(0);
-                            let ui_amount = if supply_u64 == 0 {
-                                Some(0.0)
-                            } else {
-                                let divisor = 10_u64.pow(mint.decimals as u32);
-                                Some(supply_u64 as f64 / divisor as f64)
-                            };
+                })
+                .ok_or_else(SurfpoolError::unpack_mint_account)?;
 
-                            Some(UiTokenAmount {
-                                amount: mint.supply.clone(),
-                                decimals: mint.decimals,
-                                ui_amount,
-                                ui_amount_string: real_number_string_trimmed(
-                                    supply_u64,
-                                    mint.decimals,
-                                ),
-                            })
-                        }
-                        _ => None,
-                    })
-                    .ok_or_else(|| {
-                        SurfpoolError::invalid_account_data(
-                            mint_pubkey,
-                            "Failed to parse token mint account",
-                            None::<String>,
-                        )
-                    })?
-                },
-            })
+            Ok(read.respond(token_amount_to_ui_amount_v3(supply, &mint_data)))
         })
     }
 }
@@ -689,6 +630,10 @@ impl AccountsData for SurfpoolAccountsDataRpc {
 #[cfg(test)]
 mod tests {
     use solana_account::Account;
+    use solana_account_decoder::{
+        parse_account_data::SplTokenAdditionalDataV2, parse_token::token_amount_to_ui_amount_v3,
+    };
+    use solana_client::rpc_config::RpcContextConfig;
     use solana_keypair::Keypair;
     use solana_program_option::COption;
     use solana_program_pack::Pack;
@@ -700,16 +645,19 @@ mod tests {
         address::get_associated_token_address_with_program_id,
         instruction::create_associated_token_account,
     };
-    use spl_token_2022_interface::instruction::{initialize_mint2, mint_to, transfer_checked};
+    use spl_token_2022_interface::{
+        extension::scaled_ui_amount::ScaledUiAmountConfig,
+        instruction::{initialize_mint2, mint_to, transfer_checked},
+    };
     use spl_token_interface::state::{Account as TokenAccount, AccountState, Mint};
 
     use super::*;
     use crate::{
+        rpc::minimal::{Minimal, SurfpoolMinimalRpc},
         surfnet::{
             AccountSource, GetAccountResult, remote::SurfnetRemoteClient, svm::AccountUpdatePolicy,
         },
         tests::helpers::TestSetup,
-        types::SyntheticBlockhash,
     };
 
     #[ignore = "connection-required"]
@@ -810,86 +758,22 @@ mod tests {
     }
 
     #[test]
-    fn test_get_block_commitment_past_slot() {
+    fn test_get_block_commitment_is_null_for_any_slot() {
         let setup = TestSetup::new(SurfpoolAccountsDataRpc);
         let current_slot = setup.context.svm_locker.get_latest_absolute_slot();
-        let past_slot = if current_slot > 10 {
-            current_slot - 10
-        } else {
-            0
-        };
 
-        let result = setup
-            .rpc
-            .get_block_commitment(Some(setup.context), past_slot)
-            .unwrap();
-
-        // Should return commitment data for past slot
-        assert!(result.commitment.is_some());
-        assert_eq!(result.total_stake, 0);
-    }
-
-    #[test]
-    fn test_get_block_commitment_with_actual_block() {
-        let setup = TestSetup::new(SurfpoolAccountsDataRpc);
-
-        // create a block in the SVM's block history
-        let test_slot = 12345;
-        setup.context.svm_locker.with_svm_writer(|svm_writer| {
-            use crate::surfnet::BlockHeader;
-
-            svm_writer
-                .blocks
-                .store(
-                    test_slot,
-                    BlockHeader {
-                        hash: SyntheticBlockhash::new(test_slot).to_string(),
-                        previous_blockhash: SyntheticBlockhash::new(test_slot - 1).to_string(),
-                        parent_slot: test_slot - 1,
-                        block_time: chrono::Utc::now().timestamp_millis(),
-                        block_height: test_slot,
-                        signatures: vec![],
-                    },
-                )
-                .unwrap();
-        });
-
-        let result = setup
-            .rpc
-            .get_block_commitment(Some(setup.context), test_slot)
-            .unwrap();
-
-        // should return commitment data for the existing block
-        assert!(result.commitment.is_some());
-        assert_eq!(result.total_stake, 0);
-    }
-
-    #[test]
-    fn test_get_block_commitment_no_metadata() {
-        let setup = TestSetup::new(SurfpoolAccountsDataRpc);
-
-        let result = setup.rpc.get_block_commitment(None, 123);
-
-        assert!(result.is_err());
-        // This should fail because meta is None, triggering the SurfpoolError::missing_context() path
-    }
-
-    #[test]
-    fn test_get_block_commitment_future_slot_error() {
-        let setup = TestSetup::new(SurfpoolAccountsDataRpc);
-        let current_slot = setup.context.svm_locker.get_latest_absolute_slot();
-        let future_slot = current_slot + 1000;
-
-        let result = setup
-            .rpc
-            .get_block_commitment(Some(setup.context), future_slot);
-
-        // Should return an error for future slots
-        assert!(result.is_err());
-
-        let error = result.unwrap_err();
-        assert_eq!(error.code, jsonrpc_core::ErrorCode::InvalidParams);
-        assert!(error.message.contains("Block") && error.message.contains("not found"));
+        // Like an Agave validator running Alpenglow, for past, current and future slots.
+        for slot in [0, current_slot, current_slot + 1000] {
+            assert_eq!(
+                setup
+                    .rpc
+                    .get_block_commitment(Some(setup.context.clone()), slot),
+                Ok(RpcBlockCommitment {
+                    commitment: None,
+                    total_stake: 0,
+                })
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -940,6 +824,242 @@ mod tests {
         assert_eq!(res.value.amount, "1000000000000");
         assert_eq!(res.value.decimals, 6);
         assert_eq!(res.value.ui_amount_string, "1000000");
+    }
+
+    /// A Token-2022 mint with `ScaledUiAmount` (x1, becoming x2 at t=1000) and one holder
+    /// of 1_000_000 raw units, written while the test clock is at t=123.
+    fn set_scaled_mint(
+        setup: &TestSetup<SurfpoolAccountsDataRpc>,
+        decimals: u8,
+    ) -> (Pubkey, Pubkey, ScaledUiAmountConfig) {
+        use spl_token_2022_interface::{
+            extension::{BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut},
+            state::{Account as Token2022Account, AccountState, Mint as Token2022Mint},
+        };
+        let (mint, holder) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let len = ExtensionType::try_calculate_account_len::<Token2022Mint>(&[
+            ExtensionType::ScaledUiAmount,
+        ])
+        .unwrap();
+        let mut mint_data = vec![0; len];
+        let mut state =
+            StateWithExtensionsMut::<Token2022Mint>::unpack_uninitialized(&mut mint_data).unwrap();
+        let config = state.init_extension::<ScaledUiAmountConfig>(true).unwrap();
+        config.multiplier = 1.0.into();
+        config.new_multiplier = 2.0.into();
+        config.new_multiplier_effective_timestamp = 1_000.into();
+        let config = *config;
+        state.base = Token2022Mint {
+            supply: 1_000_000,
+            decimals,
+            is_initialized: true,
+            ..Default::default()
+        };
+        state.pack_base();
+        state.init_account_type().unwrap();
+
+        let mut holder_data = vec![0; Token2022Account::LEN];
+        Token2022Account {
+            mint,
+            owner: Pubkey::new_unique(),
+            amount: 1_000_000,
+            state: AccountState::Initialized,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut holder_data);
+
+        setup.context.svm_locker.with_svm_writer(|svm| {
+            for (pubkey, data) in [(mint, mint_data), (holder, holder_data)] {
+                let account = Account {
+                    lamports: svm.inner.minimum_balance_for_rent_exemption(data.len()),
+                    data,
+                    owner: spl_token_2022_interface::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                };
+                svm.set_account(&pubkey, account).unwrap();
+            }
+        });
+        (mint, holder, config)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_token_ui_amounts_apply_mint_extensions_at_current_clock() {
+        use crate::rpc::accounts_scan::{AccountsScan, SurfpoolAccountsScanRpc};
+
+        let setup = TestSetup::new(SurfpoolAccountsDataRpc);
+        let (mint, holder, config) = set_scaled_mint(&setup, 6);
+        // The new multiplier takes effect after the mint was indexed.
+        setup.context.svm_locker.with_svm_writer(|svm| {
+            let mut clock = svm.inner.get_sysvar::<solana_clock::Clock>();
+            clock.unix_timestamp = 2_000;
+            svm.inner.set_sysvar(&clock);
+        });
+        let expected = token_amount_to_ui_amount_v3(
+            1_000_000,
+            &SplTokenAdditionalDataV2 {
+                decimals: 6,
+                scaled_ui_amount_config: Some((config, 2_000)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(expected.ui_amount, Some(2.0));
+
+        let supply = setup
+            .rpc
+            .get_token_supply(Some(setup.context.clone()), mint.to_string(), None)
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(supply, expected);
+
+        let balance = setup
+            .rpc
+            .get_token_account_balance(Some(setup.context.clone()), holder.to_string(), None)
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(balance, Some(expected.clone()));
+
+        let largest = SurfpoolAccountsScanRpc
+            .get_token_largest_accounts(Some(setup.context), mint.to_string(), None)
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(largest.len(), 1);
+        assert_eq!(largest[0].amount, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_interest_bearing_amounts_accrue_to_current_clock() {
+        use spl_token_2022_interface::{
+            extension::{
+                BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+                interest_bearing_mint::InterestBearingConfig,
+            },
+            state::{Account as Token2022Account, Mint as Token2022Mint},
+        };
+
+        let setup = TestSetup::new(SurfpoolAccountsDataRpc);
+        let (mint, holder) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let t0 = setup
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_sysvar::<Clock>().unix_timestamp);
+        let t1 = t0 + 365 * 24 * 60 * 60;
+
+        let len = ExtensionType::try_calculate_account_len::<Token2022Mint>(&[
+            ExtensionType::InterestBearingConfig,
+        ])
+        .unwrap();
+        let mut mint_data = vec![0; len];
+        let mut state =
+            StateWithExtensionsMut::<Token2022Mint>::unpack_uninitialized(&mut mint_data).unwrap();
+        let config = state.init_extension::<InterestBearingConfig>(true).unwrap();
+        config.initialization_timestamp = t0.into();
+        config.last_update_timestamp = t0.into();
+        config.pre_update_average_rate = 500.into();
+        config.current_rate = 500.into();
+        let config = *config;
+        state.base = Token2022Mint {
+            supply: 1_000_000,
+            decimals: 6,
+            is_initialized: true,
+            ..Default::default()
+        };
+        state.pack_base();
+        state.init_account_type().unwrap();
+
+        let mut holder_data = vec![0; Token2022Account::LEN];
+        Token2022Account {
+            mint,
+            owner: Pubkey::new_unique(),
+            amount: 1_000_000,
+            state: spl_token_2022_interface::state::AccountState::Initialized,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut holder_data);
+
+        setup.context.svm_locker.with_svm_writer(|svm| {
+            for (pubkey, data) in [(mint, mint_data), (holder, holder_data)] {
+                let account = Account {
+                    lamports: svm.inner.minimum_balance_for_rent_exemption(data.len()),
+                    data,
+                    owner: spl_token_2022_interface::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                };
+                svm.set_account(&pubkey, account).unwrap();
+            }
+            let mut clock = svm.inner.get_sysvar::<Clock>();
+            clock.unix_timestamp = t1;
+            svm.inner.set_sysvar(&clock);
+        });
+
+        let amount_at = |ts| {
+            token_amount_to_ui_amount_v3(
+                1_000_000,
+                &SplTokenAdditionalDataV2 {
+                    decimals: 6,
+                    interest_bearing_config: Some((config, ts)),
+                    ..Default::default()
+                },
+            )
+        };
+        let expected = amount_at(t1);
+        assert_ne!(expected, amount_at(t0));
+
+        let balance = setup
+            .rpc
+            .get_token_account_balance(Some(setup.context.clone()), holder.to_string(), None)
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(balance, Some(expected.clone()));
+
+        let account = setup
+            .rpc
+            .get_account_info(
+                Some(setup.context),
+                holder.to_string(),
+                Some(RpcAccountInfoConfig {
+                    encoding: Some(solana_account_decoder::UiAccountEncoding::JsonParsed),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .value
+            .unwrap();
+        let solana_account_decoder::UiAccountData::Json(parsed) = account.data else {
+            panic!("holder was not jsonParsed");
+        };
+        assert_eq!(
+            parsed.parsed["info"]["tokenAmount"],
+            serde_json::to_value(&expected).unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_token_supply_does_not_overflow_for_twenty_decimals() {
+        let setup = TestSetup::new(SurfpoolAccountsDataRpc);
+        let (mint, _, config) = set_scaled_mint(&setup, 20);
+        let expected = token_amount_to_ui_amount_v3(
+            1_000_000,
+            &SplTokenAdditionalDataV2 {
+                decimals: 20,
+                scaled_ui_amount_config: Some((config, 123)),
+                ..Default::default()
+            },
+        );
+
+        let supply = setup
+            .rpc
+            .get_token_supply(Some(setup.context), mint.to_string(), None)
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(supply, expected);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1623,5 +1743,134 @@ mod tests {
         );
 
         println!("✅ Account order preserved with remote: [1M lamports, None, 3M lamports]");
+    }
+
+    /// On a validator, account and token reads report the slot of the bank their commitment
+    /// selects, the same bank `getSlot` reports.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn account_reads_answer_for_the_slot_their_commitment_names() {
+        use solana_client::rpc_config::{RpcLargestAccountsConfig, RpcSupplyConfig};
+
+        use crate::rpc::accounts_scan::{AccountsScan, SurfpoolAccountsScanRpc};
+
+        let setup = TestSetup::new(SurfpoolAccountsDataRpc);
+        let (mint, holder, _) = set_scaled_mint(&setup, 6);
+        let latest = setup.context.svm_locker.get_latest_absolute_slot();
+        let depth = setup
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.finalization_slot_threshold());
+        let pubkey = Pubkey::new_unique().to_string();
+
+        for (commitment, expected_slot) in [
+            (CommitmentConfig::processed(), latest),
+            (CommitmentConfig::confirmed(), latest - 1),
+            (CommitmentConfig::finalized(), latest - depth),
+        ] {
+            let context_config = RpcContextConfig {
+                commitment: Some(commitment),
+                min_context_slot: None,
+            };
+            let account_config = RpcAccountInfoConfig {
+                commitment: Some(commitment),
+                ..Default::default()
+            };
+
+            let slots = [
+                SurfpoolMinimalRpc
+                    .get_slot(Some(setup.context.clone()), Some(context_config))
+                    .unwrap(),
+                setup
+                    .rpc
+                    .get_account_info(
+                        Some(setup.context.clone()),
+                        pubkey.clone(),
+                        Some(account_config.clone()),
+                    )
+                    .await
+                    .unwrap()
+                    .context
+                    .slot,
+                setup
+                    .rpc
+                    .get_multiple_accounts(
+                        Some(setup.context.clone()),
+                        vec![pubkey.clone()],
+                        Some(account_config),
+                    )
+                    .await
+                    .unwrap()
+                    .context
+                    .slot,
+                SurfpoolMinimalRpc
+                    .get_balance(
+                        Some(setup.context.clone()),
+                        pubkey.clone(),
+                        Some(context_config),
+                    )
+                    .await
+                    .unwrap()
+                    .context
+                    .slot,
+                setup
+                    .rpc
+                    .get_token_account_balance(
+                        Some(setup.context.clone()),
+                        holder.to_string(),
+                        Some(commitment),
+                    )
+                    .await
+                    .unwrap()
+                    .context
+                    .slot,
+                setup
+                    .rpc
+                    .get_token_supply(
+                        Some(setup.context.clone()),
+                        mint.to_string(),
+                        Some(commitment),
+                    )
+                    .await
+                    .unwrap()
+                    .context
+                    .slot,
+                SurfpoolAccountsScanRpc
+                    .get_token_largest_accounts(
+                        Some(setup.context.clone()),
+                        mint.to_string(),
+                        Some(commitment),
+                    )
+                    .await
+                    .unwrap()
+                    .context
+                    .slot,
+                SurfpoolAccountsScanRpc
+                    .get_largest_accounts(
+                        Some(setup.context.clone()),
+                        Some(RpcLargestAccountsConfig {
+                            commitment: Some(commitment),
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    .context
+                    .slot,
+                SurfpoolAccountsScanRpc
+                    .get_supply(
+                        Some(setup.context.clone()),
+                        Some(RpcSupplyConfig {
+                            commitment: Some(commitment),
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    .context
+                    .slot,
+            ];
+
+            assert_eq!(slots, [expected_slot; 9], "{commitment:?}");
+        }
     }
 }

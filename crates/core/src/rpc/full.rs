@@ -15,41 +15,40 @@ use solana_client::{
     rpc_custom_error::RpcCustomError,
     rpc_response::{
         RpcBlockhash, RpcConfirmedTransactionStatusWithSignature, RpcContactInfo,
-        RpcInflationReward, RpcPerfSample, RpcPrioritizationFee, RpcResponseContext,
-        RpcSimulateTransactionResult,
+        RpcInflationReward, RpcPerfSample, RpcPrioritizationFee, RpcSimulateTransactionResult,
     },
 };
 use solana_clock::{Slot, UnixTimestamp};
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_message::{VersionedMessage, compiled_instruction::CompiledInstruction};
+use solana_message::{AccountKeys, VersionedMessage, compiled_instruction::CompiledInstruction};
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::response::Response as RpcResponse;
 use solana_sdk_ids::compute_budget;
 use solana_signature::Signature;
+use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction_error::TransactionError;
 use solana_transaction_status::{
     EncodedConfirmedTransactionWithStatusMeta, EncodedTransactionWithStatusMeta,
     TransactionBinaryEncoding, TransactionConfirmationStatus, TransactionStatus, UiConfirmedBlock,
-    UiTransactionEncoding,
+    UiTransactionEncoding, map_inner_instructions, parse_ui_inner_instructions,
 };
-use surfpool_types::{SimnetCommand, TransactionStatusEvent};
+use surfpool_types::{
+    SerialVmMutationResult, SerialVmMutationTask, SimnetCommand, TransactionStatusEvent,
+};
 
 use super::{
     RunloopContext, State, SurfnetRpcContext,
     utils::{
-        decode_and_deserialize, decode_rpc_versioned_transaction,
-        transform_tx_metadata_to_ui_accounts, verify_pubkey,
+        decode_and_deserialize, decode_rpc_versioned_transaction, into_versioned_transaction,
+        verify_and_parse_signatures_for_address_params, verify_pubkey,
     },
 };
 use crate::{
     SURFPOOL_IDENTITY_PUBKEY,
     error::{SurfpoolError, SurfpoolResult},
     rpc::utils::{adjust_default_transaction_config, get_default_transaction_config},
-    surfnet::{
-        CoupledAccount, FINALIZATION_SLOT_THRESHOLD, GetAccountResult, GetTransactionResult,
-        locker::SvmAccessContext, svm::MAX_RECENT_BLOCKHASHES_STANDARD,
-    },
+    surfnet::GetTransactionResult,
     types::{SurfnetTransactionStatus, surfpool_tx_metadata_to_litesvm_tx_metadata},
 };
 
@@ -649,7 +648,7 @@ pub trait Full {
         meta: Self::Metadata,
         data: String,
         config: Option<SurfpoolRpcSendTransactionConfig>,
-    ) -> Result<String>;
+    ) -> BoxFuture<Result<String>>;
 
     /// Simulates a transaction without sending it to the network.
     ///
@@ -1077,7 +1076,7 @@ pub trait Full {
     ///   - `before`: Start search before this signature.
     ///   - `until`: Search until this signature (exclusive).
     ///   - `limit`: Maximum number of results to return (default: 1,000; max: 1,000).
-    ///   - `commitment`: The level of commitment desired (e.g., finalized).
+    ///   - `commitment`: `confirmed` or `finalized` (default); `processed` is rejected.
     ///   - `minContextSlot`: The minimum slot that the query should be evaluated at.
     ///
     /// ## Returns
@@ -1087,7 +1086,7 @@ pub trait Full {
     /// - `err`: If the transaction failed, an error object; otherwise `null`.
     /// - `memo`: Optional memo attached to the transaction.
     /// - `blockTime`: Approximate production time of the block containing the transaction (Unix timestamp).
-    /// - `confirmationStatus`: One of `processed`, `confirmed`, or `finalized`.
+    /// - `confirmationStatus`: `confirmed` or `finalized`.
     ///
     /// ## Example Request
     /// ```json
@@ -1226,7 +1225,7 @@ pub trait Full {
     /// # See Also
     /// - `getBlock`, `getBlockTime`, `minimumLedgerSlot`
     #[rpc(meta, name = "getFirstAvailableBlock")]
-    fn get_first_available_block(&self, meta: Self::Metadata) -> Result<Slot>;
+    fn get_first_available_block(&self, meta: Self::Metadata) -> BoxFuture<Result<Slot>>;
 
     /// Returns the latest blockhash and associated metadata needed to sign and send a transaction.
     ///
@@ -1543,14 +1542,10 @@ impl Full for SurfpoolFullRpc {
                 }
             };
 
-            let current_slot = svm_locker.get_epoch_info().absolute_slot;
-            if let Some(slot) = config.as_ref().and_then(|config| config.min_context_slot) {
-                if slot > current_slot {
-                    return Err(Error::invalid_params(
-                        "Minimum context slot has not been reached",
-                    ));
-                }
-            };
+            svm_locker.read_slot(
+                config.as_ref().and_then(|config| config.commitment),
+                config.as_ref().and_then(|config| config.min_context_slot),
+            )?;
 
             let pubkeys = address_strs
                 .iter()
@@ -1670,7 +1665,7 @@ impl Full for SurfpoolFullRpc {
         Box::pin(async move {
             // Capture the context slot once at the beginning to ensure consistency
             // across all signature lookups, even if the slot advances during the loop
-            let context_slot = svm_locker.get_latest_absolute_slot();
+            let read = svm_locker.read_slot(Some(CommitmentConfig::processed()), None)?;
 
             let mut responses = Vec::with_capacity(signatures.len());
             for signature in signatures.into_iter() {
@@ -1691,10 +1686,7 @@ impl Full for SurfpoolFullRpc {
                 }
                 responses.push(status);
             }
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(context_slot),
-                value: responses,
-            })
+            Ok(read.respond(responses))
         })
     }
 
@@ -1720,15 +1712,36 @@ impl Full for SurfpoolFullRpc {
             return Err(SurfpoolError::missing_context().into());
         };
         let svm_locker = ctx.svm_locker;
-        let res = svm_locker
-            .airdrop(&pubkey, lamports)
-            .map_err(Error::from)?
-            .map_err(|err| Error::invalid_params(format!("failed to send transaction: {err:?}")))?;
-        let _ = ctx
-            .simnet_commands_tx
-            .try_send(SimnetCommand::AirdropProcessed);
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        let task = SerialVmMutationTask::new(move || {
+            Box::pin(async move {
+                let result = svm_locker
+                    .airdrop(&pubkey, lamports)
+                    .map_err(Error::from)
+                    .and_then(|result| {
+                        result.map_err(|err| {
+                            Error::invalid_params(format!("failed to send transaction: {err:?}"))
+                        })
+                    })
+                    .map(|result| result.signature.to_string());
+                let should_produce_block = result.is_ok();
+                let _ = reply_tx.send(result);
+                if should_produce_block {
+                    SerialVmMutationResult::ProduceBlock
+                } else {
+                    SerialVmMutationResult::NoBlock
+                }
+            })
+        });
+        ctx.simnet_commands_tx
+            .send(SimnetCommand::ProcessSerialVmMutation(task))
+            .map_err(|_| RpcCustomError::NodeUnhealthy {
+                num_slots_behind: None,
+            })?;
 
-        Ok(res.signature.to_string())
+        reply_rx.recv().map_err(|_| RpcCustomError::NodeUnhealthy {
+            num_slots_behind: None,
+        })?
     }
 
     fn send_transaction(
@@ -1736,163 +1749,214 @@ impl Full for SurfpoolFullRpc {
         meta: Self::Metadata,
         data: String,
         config: Option<SurfpoolRpcSendTransactionConfig>,
-    ) -> Result<String> {
-        #[cfg(feature = "prometheus")]
-        let rpc_start = std::time::Instant::now();
+    ) -> BoxFuture<Result<String>> {
+        Box::pin(async move {
+            #[cfg(feature = "prometheus")]
+            let rpc_start = std::time::Instant::now();
 
-        let config = config.unwrap_or_default();
-        let unsanitized_tx = decode_rpc_versioned_transaction(data, config.base.encoding)?;
-        let signatures = unsanitized_tx.signatures.clone();
-        let signature = signatures[0];
-        // Clone the message before moving the transaction, as we'll need it for error reporting
-        let tx_message = unsanitized_tx.message.clone();
-
-        let Some(ctx) = meta else {
-            return Err(RpcCustomError::NodeUnhealthy {
-                num_slots_behind: None,
-            }
-            .into());
-        };
-
-        if !config.base.skip_preflight {
-            let preflight_commitment = CommitmentConfig {
-                commitment: config.base.preflight_commitment.unwrap_or_default(),
+            let config = config.unwrap_or_default();
+            let transaction = decode_rpc_versioned_transaction(data, config.base.encoding)?;
+            let signature = transaction.signatures()[0];
+            // Preflight and error reports read a copy, as the runloop takes the transaction.
+            let tx = VersionedTransaction {
+                signatures: transaction.signatures().to_vec(),
+                message: transaction.get_message().message.clone(),
             };
-            let blockhash_visible = ctx.svm_locker.with_svm_reader(|svm_reader| {
-                svm_reader
-                    .is_blockhash_visible_at(tx_message.recent_blockhash(), &preflight_commitment)
-            });
-            if !blockhash_visible {
-                let error = TransactionError::BlockhashNotFound;
-                return Err(Error {
-                    data: Some(
-                        serde_json::to_value(get_simulate_transaction_result(
-                            TransactionMetadata::default(),
-                            None,
-                            Some(error.clone()),
-                            None,
-                            false,
-                            &tx_message,
-                            None,
-                            None,
-                        ))
-                        .map_err(|e| {
-                            Error::invalid_params(format!(
-                                "Failed to serialize simulation result: {e}"
-                            ))
-                        })?,
-                    ),
-                    message: format!("Transaction simulation failed: {error}"),
-                    code: jsonrpc_core::ErrorCode::ServerError(-32002),
-                });
-            }
-        }
 
-        let (status_update_tx, status_update_rx) = crossbeam_channel::bounded(1);
-        ctx.svm_locker.mark_transaction_pending(signature);
-        if ctx
-            .simnet_commands_tx
-            .send(SimnetCommand::ProcessTransaction(
-                ctx.id,
-                unsanitized_tx,
-                status_update_tx,
-                config.base.skip_preflight,
-                config.skip_sig_verify,
-            ))
-            .is_err()
-        {
-            ctx.svm_locker.mark_transaction_complete(&signature);
-            return Err(RpcCustomError::NodeUnhealthy {
-                num_slots_behind: None,
-            }
-            .into());
-        }
+            let Some(ctx) = meta else {
+                return Err(RpcCustomError::NodeUnhealthy {
+                    num_slots_behind: None,
+                }
+                .into());
+            };
 
-        match status_update_rx.recv() {
-            Ok(TransactionStatusEvent::SimulationFailure((error, metadata))) => {
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = crate::telemetry::metrics() {
-                    m.record_transaction(false, rpc_start.elapsed().as_millis() as u64);
-                    m.record_rpc_request("sendTransaction", rpc_start.elapsed().as_millis() as u64);
-                }
-                return Err(Error {
-                    data: Some(
-                        serde_json::to_value(get_simulate_transaction_result(
-                            surfpool_tx_metadata_to_litesvm_tx_metadata(&metadata),
-                            None,
-                            Some(error.clone()),
-                            None,
-                            false,
-                            &tx_message,
-                            None, // No loaded addresses available in error reporting context
-                            None,
-                        ))
-                        .map_err(|e| {
-                            Error::invalid_params(format!(
-                                "Failed to serialize simulation result: {e}"
+            let preflight_commitment = CommitmentConfig {
+                commitment: if config.base.skip_preflight {
+                    CommitmentLevel::Processed
+                } else {
+                    config.base.preflight_commitment.unwrap_or_default()
+                },
+            };
+            ctx.svm_locker
+                .read_slot(Some(preflight_commitment), config.base.min_context_slot)?;
+
+            if !config.base.skip_preflight {
+                // Agave verifies the signatures, then simulates at the preflight bank: lifetime
+                // (blockhash or durable nonce) first, then a status cache that holds only the
+                // slots up to the bank's own. A duplicate that bank cannot see yet passes, and the
+                // runloop drops it. A transaction's full lifetime check (its nonce account may
+                // still be on the datasource) runs in the runloop after its accounts load; here it
+                // only decides a duplicate, whose accounts are local since it ran.
+                let preflight_error = ctx.svm_locker.with_svm_reader(|svm_reader| {
+                    let sigverify = !config
+                        .skip_sig_verify
+                        .unwrap_or(svm_reader.skip_signature_verification);
+                    let duplicate = svm_reader.processed_slot(&tx).is_some_and(|slot| {
+                        slot <= svm_reader.slot_for_commitment(&preflight_commitment)
+                    });
+                    if sigverify && tx.verify_with_results().contains(&false) {
+                        Some(TransactionError::SignatureFailure)
+                    } else if !svm_reader.is_blockhash_visible_at(
+                        tx.message.recent_blockhash(),
+                        &preflight_commitment,
+                    ) || (duplicate && !svm_reader.validate_transaction_blockhash(&tx))
+                    {
+                        Some(TransactionError::BlockhashNotFound)
+                    } else if duplicate {
+                        Some(TransactionError::AlreadyProcessed)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(error) = preflight_error {
+                    return Err(Error {
+                        data: Some(
+                            serde_json::to_value(get_simulate_transaction_result(
+                                TransactionMetadata::default(),
+                                None,
+                                Some(error.clone()),
+                                None,
+                                false,
+                                &tx.message,
+                                None,
+                                Some(0),
                             ))
-                        })?,
-                    ),
-                    message: format!(
-                        "Transaction simulation failed: {}{}",
-                        error,
-                        if metadata.logs.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                ": {} log messages:\n{}",
-                                metadata.logs.len(),
-                                metadata.logs.iter().map(|l| l.to_string()).join("\n")
-                            )
-                        }
-                    ),
-                    code: jsonrpc_core::ErrorCode::ServerError(-32002),
-                });
-            }
-            Ok(TransactionStatusEvent::ExecutionFailure(_)) => {
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = crate::telemetry::metrics() {
-                    m.record_transaction(false, rpc_start.elapsed().as_millis() as u64);
+                            .map_err(|e| {
+                                Error::invalid_params(format!(
+                                    "Failed to serialize simulation result: {e}"
+                                ))
+                            })?,
+                        ),
+                        message: format!("Transaction simulation failed: {error}"),
+                        code: jsonrpc_core::ErrorCode::ServerError(-32002),
+                    });
                 }
             }
-            Ok(TransactionStatusEvent::VerificationFailure(signature)) => {
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = crate::telemetry::metrics() {
-                    m.record_transaction(false, rpc_start.elapsed().as_millis() as u64);
-                    m.record_rpc_request("sendTransaction", rpc_start.elapsed().as_millis() as u64);
+
+            let (status_update_tx, status_update_rx) = crossbeam_channel::bounded(1);
+            ctx.svm_locker.mark_transaction_pending(signature);
+            if ctx
+                .simnet_commands_tx
+                .send(SimnetCommand::ProcessTransaction(
+                    ctx.id,
+                    transaction,
+                    status_update_tx,
+                    config.base.skip_preflight,
+                    config.skip_sig_verify,
+                ))
+                .is_err()
+            {
+                ctx.svm_locker.mark_transaction_complete(&signature);
+                return Err(RpcCustomError::NodeUnhealthy {
+                    num_slots_behind: None,
                 }
-                return Err(Error {
-                    data: None,
-                    message: format!("Transaction verification failed for transaction {signature}"),
-                    code: jsonrpc_core::ErrorCode::ServerError(-32002),
-                });
+                .into());
             }
-            Err(e) => {
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = crate::telemetry::metrics() {
-                    m.record_transaction(false, rpc_start.elapsed().as_millis() as u64);
-                    m.record_rpc_request("sendTransaction", rpc_start.elapsed().as_millis() as u64);
-                }
-                return Err(Error {
+
+            let status_update = tokio::task::spawn_blocking(move || status_update_rx.recv())
+                .await
+                .map_err(|e| Error {
                     data: None,
                     message: format!("Failed to process transaction: {e}"),
                     code: jsonrpc_core::ErrorCode::ServerError(-32002),
-                });
-            }
-            Ok(TransactionStatusEvent::Success(_)) =>
-            {
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = crate::telemetry::metrics() {
-                    m.record_transaction(true, rpc_start.elapsed().as_millis() as u64);
+                })?;
+
+            match status_update {
+                Ok(TransactionStatusEvent::SimulationFailure((error, metadata))) => {
+                    #[cfg(feature = "prometheus")]
+                    if let Some(m) = crate::telemetry::metrics() {
+                        m.record_transaction(false, rpc_start.elapsed().as_millis() as u64);
+                        m.record_rpc_request(
+                            "sendTransaction",
+                            rpc_start.elapsed().as_millis() as u64,
+                        );
+                    }
+                    return Err(Error {
+                        data: Some(
+                            serde_json::to_value(get_simulate_transaction_result(
+                                surfpool_tx_metadata_to_litesvm_tx_metadata(&metadata),
+                                None,
+                                Some(error.clone()),
+                                None,
+                                false,
+                                &tx.message,
+                                None, // No loaded addresses available in error reporting context
+                                Some(metadata.loaded_accounts_data_size),
+                            ))
+                            .map_err(|e| {
+                                Error::invalid_params(format!(
+                                    "Failed to serialize simulation result: {e}"
+                                ))
+                            })?,
+                        ),
+                        message: format!(
+                            "Transaction simulation failed: {}{}",
+                            error,
+                            if metadata.logs.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    ": {} log messages:\n{}",
+                                    metadata.logs.len(),
+                                    metadata.logs.iter().map(|l| l.to_string()).join("\n")
+                                )
+                            }
+                        ),
+                        code: jsonrpc_core::ErrorCode::ServerError(-32002),
+                    });
+                }
+                Ok(TransactionStatusEvent::ExecutionFailure(_)) => {
+                    #[cfg(feature = "prometheus")]
+                    if let Some(m) = crate::telemetry::metrics() {
+                        m.record_transaction(false, rpc_start.elapsed().as_millis() as u64);
+                    }
+                }
+                Ok(TransactionStatusEvent::VerificationFailure(signature)) => {
+                    #[cfg(feature = "prometheus")]
+                    if let Some(m) = crate::telemetry::metrics() {
+                        m.record_transaction(false, rpc_start.elapsed().as_millis() as u64);
+                        m.record_rpc_request(
+                            "sendTransaction",
+                            rpc_start.elapsed().as_millis() as u64,
+                        );
+                    }
+                    return Err(Error {
+                        data: None,
+                        message: format!(
+                            "Transaction verification failed for transaction {signature}"
+                        ),
+                        code: jsonrpc_core::ErrorCode::ServerError(-32002),
+                    });
+                }
+                Err(e) => {
+                    #[cfg(feature = "prometheus")]
+                    if let Some(m) = crate::telemetry::metrics() {
+                        m.record_transaction(false, rpc_start.elapsed().as_millis() as u64);
+                        m.record_rpc_request(
+                            "sendTransaction",
+                            rpc_start.elapsed().as_millis() as u64,
+                        );
+                    }
+                    return Err(Error {
+                        data: None,
+                        message: format!("Failed to process transaction: {e}"),
+                        code: jsonrpc_core::ErrorCode::ServerError(-32002),
+                    });
+                }
+                Ok(TransactionStatusEvent::Success(_)) => {
+                    #[cfg(feature = "prometheus")]
+                    if let Some(m) = crate::telemetry::metrics() {
+                        m.record_transaction(true, rpc_start.elapsed().as_millis() as u64);
+                    }
                 }
             }
-        }
 
-        #[cfg(feature = "prometheus")]
-        if let Some(m) = crate::telemetry::metrics() {
-            m.record_rpc_request("sendTransaction", rpc_start.elapsed().as_millis() as u64);
-        }
-        Ok(signature.to_string())
+            #[cfg(feature = "prometheus")]
+            if let Some(m) = crate::telemetry::metrics() {
+                m.record_rpc_request("sendTransaction", rpc_start.elapsed().as_millis() as u64);
+            }
+            Ok(signature.to_string())
+        })
     }
 
     fn simulate_transaction(
@@ -1907,8 +1971,8 @@ impl Full for SurfpoolFullRpc {
             return SurfpoolError::sig_verify_replace_recent_blockhash_collision().into();
         }
 
-        let mut unsanitized_tx = match decode_rpc_versioned_transaction(data, config.encoding) {
-            Ok(tx) => tx,
+        let mut tx = match decode_rpc_versioned_transaction(data, config.encoding) {
+            Ok(tx) => into_versioned_transaction(tx),
             Err(e) => return Box::pin(async move { Err(e) }),
         };
 
@@ -1922,100 +1986,49 @@ impl Full for SurfpoolFullRpc {
 
         Box::pin(async move {
             let loaded_addresses = svm_locker
-                .get_loaded_addresses(&remote_ctx, &unsanitized_tx.message)
+                .get_loaded_addresses(&remote_ctx, &tx.message)
                 .await?;
             let transaction_pubkeys = svm_locker.get_pubkeys_from_message(
-                &unsanitized_tx.message,
+                &tx.message,
                 loaded_addresses.as_ref().map(|l| l.all_loaded_addresses()),
             );
 
-            let SvmAccessContext {
-                slot,
-                inner: account_updates,
-                latest_blockhash,
-                latest_epoch_info,
-            } = svm_locker
+            svm_locker
                 .get_multiple_accounts(&remote_ctx, &transaction_pubkeys, None)
                 .await?;
-
-            let mut seen_accounts = std::collections::HashSet::new();
-            let mut loaded_accounts_data_size: u64 = 0;
-
-            let mut track_accounts_data_size =
-                |account_update: &GetAccountResult| match account_update {
-                    GetAccountResult::FoundAccount(pubkey, account, _) => {
-                        if seen_accounts.insert(*pubkey) {
-                            loaded_accounts_data_size += account.data.len() as u64;
-                        }
-                    }
-                    // According to SIMD 0186, program data is tracked as well as program accounts
-                    GetAccountResult::FoundCoupledAccount(
-                        (pubkey, account),
-                        CoupledAccount::ProgramData(pd_pubkey, pd_account),
-                        _,
-                    ) => {
-                        if seen_accounts.insert(*pubkey) {
-                            loaded_accounts_data_size += account.data.len() as u64;
-                        }
-                        if let Some(pd) = pd_account {
-                            if seen_accounts.insert(*pd_pubkey) {
-                                loaded_accounts_data_size += pd.data.len() as u64;
-                            }
-                        }
-                    }
-                    GetAccountResult::FoundCoupledAccount(
-                        (pubkey, account),
-                        CoupledAccount::Mint(td_pubkey, td_account),
-                        _,
-                    ) => {
-                        if seen_accounts.insert(*pubkey) {
-                            loaded_accounts_data_size += account.data.len() as u64;
-                        }
-                        if let Some(td) = td_account {
-                            let td_key_in_tx_pubkeys =
-                                transaction_pubkeys.iter().find(|k| **k == *td_pubkey);
-                            // Only count token data accounts that are explicitly loaded by the transaction
-                            if td_key_in_tx_pubkeys.is_some() && seen_accounts.insert(*td_pubkey) {
-                                loaded_accounts_data_size += td.data.len() as u64;
-                            }
-                        }
-                    }
-                    GetAccountResult::None(_) => {}
-                };
-
-            for res in account_updates.iter() {
-                track_accounts_data_size(res);
-            }
 
             // Convert TransactionLoadedAddresses to LoadedAddresses before it gets consumed
             let loaded_addresses_data = loaded_addresses.as_ref().map(|la| la.loaded_addresses());
 
-            if let Some(alt_pubkeys) = loaded_addresses.map(|l| l.alt_addresses()) {
-                let alt_updates = svm_locker
-                    .get_multiple_accounts(&remote_ctx, &alt_pubkeys, None)
-                    .await?
-                    .inner;
-                for res in alt_updates.iter() {
-                    track_accounts_data_size(res);
-                }
-            }
-
-            let replacement_blockhash = if config.replace_recent_blockhash {
-                unsanitized_tx
-                    .message
-                    .set_recent_blockhash(latest_blockhash);
-                Some(RpcBlockhash {
-                    blockhash: latest_blockhash.to_string(),
-                    last_valid_block_height: latest_epoch_info.block_height,
-                })
-            } else {
-                None
+            // Like Agave's simulation bank: the context slot, the replacement blockhash and the
+            // simulated state come from one guard, taken once the accounts are loaded.
+            let (read, replacement_blockhash, tx_message, simulation) = svm_locker
+                .with_svm_reader(|svm_reader| {
+                    let read = svm_reader.read_slot(config.commitment, config.min_context_slot)?;
+                    let replacement_blockhash = config.replace_recent_blockhash.then(|| {
+                        let (blockhash, last_valid_block_height) =
+                            svm_reader.latest_blockhash_at(&config.commitment.unwrap_or_default());
+                        tx.message.set_recent_blockhash(blockhash);
+                        RpcBlockhash {
+                            blockhash: blockhash.to_string(),
+                            last_valid_block_height,
+                        }
+                    });
+                    // Clone the message before moving the transaction for result formatting
+                    let tx_message = tx.message.clone();
+                    let simulation = svm_reader.simulate_transaction(tx, config.sig_verify);
+                    Ok::<_, jsonrpc_core::Error>((
+                        read,
+                        replacement_blockhash,
+                        tx_message,
+                        simulation,
+                    ))
+                })?;
+            let loaded_accounts_data_size = match &simulation {
+                Ok(info) => info.meta.loaded_accounts_data_size,
+                Err(info) => info.meta.loaded_accounts_data_size,
             };
-
-            // Clone the message before moving the transaction for later use in result formatting
-            let tx_message = unsanitized_tx.message.clone();
-
-            let value = match svm_locker.simulate_transaction(unsanitized_tx, config.sig_verify) {
+            let value = match simulation {
                 Ok(tx_info) => {
                     let mut accounts = None;
                     if let Some(observed_accounts) = config.accounts {
@@ -2048,7 +2061,7 @@ impl Full for SurfpoolFullRpc {
                         config.inner_instructions,
                         &tx_message,
                         loaded_addresses_data.as_ref(),
-                        Some(loaded_accounts_data_size as u32),
+                        Some(loaded_accounts_data_size),
                     )
                 }
                 Err(tx_info) => get_simulate_transaction_result(
@@ -2059,14 +2072,11 @@ impl Full for SurfpoolFullRpc {
                     config.inner_instructions,
                     &tx_message,
                     loaded_addresses_data.as_ref(),
-                    Some(loaded_accounts_data_size as u32),
+                    Some(loaded_accounts_data_size),
                 ),
             };
 
-            Ok(RpcResponse {
-                context: RpcResponseContext::new(slot),
-                value,
-            })
+            Ok(read.respond(value))
         })
     }
 
@@ -2128,21 +2138,8 @@ impl Full for SurfpoolFullRpc {
         };
 
         Box::pin(async move {
-            let block_time = svm_locker.with_svm_reader(|svm_reader| {
-                Ok::<_, jsonrpc_core::Error>(match svm_reader.blocks.get(&slot)? {
-                    Some(block) => Some(block.block_time),
-                    None => {
-                        // With sparse block storage, calculate time for missing blocks
-                        if svm_reader.is_slot_in_valid_range(slot) {
-                            let time_ms = svm_reader.calculate_block_time_for_slot(slot);
-                            Some((time_ms / 1_000) as i64)
-                        } else {
-                            None
-                        }
-                    }
-                })
-            })?;
-            Ok(block_time)
+            let block = svm_locker.with_svm_reader(|svm| svm.get_block_or_reconstruct(slot))?;
+            Ok(block.map(|block| block.block_time))
         })
     }
 
@@ -2153,33 +2150,19 @@ impl Full for SurfpoolFullRpc {
         wrapper: Option<RpcBlocksConfigWrapper>,
         config: Option<RpcContextConfig>,
     ) -> BoxFuture<Result<Vec<Slot>>> {
-        let end_slot = match wrapper {
-            Some(RpcBlocksConfigWrapper::EndSlotOnly(end_slot)) => end_slot,
-            Some(RpcBlocksConfigWrapper::ConfigOnly(_)) => None,
-            None => None,
-        };
-
-        let config = config.unwrap_or_default();
+        let (end_slot, wrapper_config) = wrapper.map(|wrapper| wrapper.unzip()).unwrap_or_default();
+        let config = config.or(wrapper_config).unwrap_or_default();
         // get blocks should default to processed rather than finalized to default to the most recent
         let commitment = config.commitment.unwrap_or(CommitmentConfig {
             commitment: CommitmentLevel::Processed,
         });
 
         const MAX_SLOT_RANGE: u64 = 500_000;
-        if let Some(end) = end_slot {
-            if end < start_slot {
-                // early return for invalid range
-                return Box::pin(async { Ok(vec![]) });
-            }
-            if end.saturating_sub(start_slot) > MAX_SLOT_RANGE {
-                return Box::pin(async move {
-                    Err(Error::invalid_params(format!(
-                        "Slot range too large. Maximum: {}, Requested: {}",
-                        MAX_SLOT_RANGE,
-                        end.saturating_sub(start_slot)
-                    )))
-                });
-            }
+        if let Some(end) = end_slot
+            && end < start_slot
+        {
+            // early return for invalid range
+            return Box::pin(async { Ok(vec![]) });
         }
 
         let SurfnetRpcContext {
@@ -2191,36 +2174,14 @@ impl Full for SurfpoolFullRpc {
         };
 
         Box::pin(async move {
-            let committed_latest_slot = svm_locker.get_slot_for_commitment(&commitment);
+            let committed_latest_slot = svm_locker
+                .read_slot(Some(commitment), config.min_context_slot)?
+                .slot();
+            // As in Agave, a missing end slot means the largest range allowed, and
+            // the range is checked after clamping it to the latest slot.
             let effective_end_slot = end_slot
-                .map(|end| end.min(committed_latest_slot))
-                .unwrap_or(committed_latest_slot);
-
-            let genesis_slot = svm_locker.with_svm_reader(|svm| svm.genesis_slot);
-
-            let (local_min_slot, local_slots, effective_end_slot) = if effective_end_slot
-                < start_slot
-            {
-                (None, vec![], effective_end_slot)
-            } else {
-                // With sparse block storage, all slots from genesis_slot onwards are valid
-                // Return all slots in the requested range instead of filtering by stored blocks
-                let local_min_slot = Some(genesis_slot);
-                let local_slots: Vec<Slot> = (start_slot.max(genesis_slot)..=effective_end_slot)
-                    .filter(|slot| *slot <= committed_latest_slot)
-                    .collect();
-
-                (local_min_slot, local_slots, effective_end_slot)
-            };
-
-            if let Some(min_context_slot) = config.min_context_slot {
-                if committed_latest_slot < min_context_slot {
-                    return Err(RpcCustomError::MinContextSlotNotReached {
-                        context_slot: min_context_slot,
-                    }
-                    .into());
-                }
-            }
+                .unwrap_or_else(|| start_slot.saturating_add(MAX_SLOT_RANGE))
+                .min(committed_latest_slot);
 
             if effective_end_slot.saturating_sub(start_slot) > MAX_SLOT_RANGE {
                 return Err(Error::invalid_params(format!(
@@ -2229,6 +2190,24 @@ impl Full for SurfpoolFullRpc {
                     effective_end_slot.saturating_sub(start_slot)
                 )));
             }
+
+            let genesis_slot = svm_locker.with_svm_reader(|svm| svm.genesis_slot);
+
+            let (local_min_slot, local_slots, effective_end_slot) =
+                if effective_end_slot < start_slot {
+                    (None, vec![], effective_end_slot)
+                } else {
+                    // With sparse block storage, all slots from genesis_slot onwards are valid
+                    // Return all slots in the requested range instead of filtering by stored blocks
+                    let local_min_slot = Some(genesis_slot);
+                    // A slot a time travel skipped holds no block.
+                    let runs = svm_locker.with_svm_reader(|svm| {
+                        svm.block_runs(start_slot.max(genesis_slot), effective_end_slot)
+                    });
+                    let local_slots: Vec<Slot> = runs.into_iter().flatten().collect();
+
+                    (local_min_slot, local_slots, effective_end_slot)
+                };
 
             let remote_slots = if let (Some((remote_client, _)), Some(local_min)) =
                 (&remote_ctx, local_min_slot)
@@ -2265,10 +2244,6 @@ impl Full for SurfpoolFullRpc {
             combined_slots.extend(local_slots);
             combined_slots.sort_unstable();
             combined_slots.dedup();
-
-            if combined_slots.len() > MAX_SLOT_RANGE as usize {
-                combined_slots.truncate(MAX_SLOT_RANGE as usize);
-            }
 
             Ok(combined_slots)
         })
@@ -2311,23 +2286,19 @@ impl Full for SurfpoolFullRpc {
         };
 
         Box::pin(async move {
-            let committed_latest_slot = svm_locker.get_slot_for_commitment(&commitment);
+            let committed_latest_slot = svm_locker
+                .read_slot(Some(commitment), config.min_context_slot)?
+                .slot();
             let genesis_slot = svm_locker.with_svm_reader(|svm| svm.genesis_slot);
 
             // With sparse block storage, all slots from genesis_slot onwards are valid
             // Return all slots in the requested range instead of filtering by stored blocks
             let local_min_slot = Some(genesis_slot);
-            let local_slots: Vec<Slot> =
-                (start_slot.max(genesis_slot)..=committed_latest_slot).collect();
-
-            if let Some(min_context_slot) = config.min_context_slot {
-                if committed_latest_slot < min_context_slot {
-                    return Err(RpcCustomError::MinContextSlotNotReached {
-                        context_slot: min_context_slot,
-                    }
-                    .into());
-                }
-            }
+            // A slot a time travel skipped holds no block.
+            let runs = svm_locker.with_svm_reader(|svm| {
+                svm.block_runs(start_slot.max(genesis_slot), committed_latest_slot)
+            });
+            let local_slots: Vec<Slot> = runs.into_iter().flatten().take(limit).collect();
 
             // fetch remote blocks when needed, using the same logic as get_blocks
             let remote_slots = if let (Some((remote_client, _)), Some(local_min)) =
@@ -2409,10 +2380,17 @@ impl Full for SurfpoolFullRpc {
         address: String,
         config: Option<RpcSignaturesForAddressConfig>,
     ) -> BoxFuture<Result<Vec<RpcConfirmedTransactionStatusWithSignature>>> {
-        let pubkey = match verify_pubkey(&address) {
-            Ok(s) => s,
-            Err(e) => return e.into(),
-        };
+        let RpcSignaturesForAddressConfig {
+            before,
+            until,
+            limit,
+            ..
+        } = config.clone().unwrap_or_default();
+        let pubkey =
+            match verify_and_parse_signatures_for_address_params(address, before, until, limit) {
+                Ok((pubkey, ..)) => pubkey,
+                Err(e) => return Box::pin(async move { Err(e) }),
+            };
         let SurfnetRpcContext {
             svm_locker,
             remote_ctx,
@@ -2422,6 +2400,16 @@ impl Full for SurfpoolFullRpc {
         };
 
         Box::pin(async move {
+            let commitment = config.as_ref().and_then(|config| config.commitment);
+            if !commitment.unwrap_or_default().is_at_least_confirmed() {
+                return Err(Error::invalid_params(
+                    "Method does not support commitment below `confirmed`",
+                ));
+            }
+            svm_locker.read_slot(
+                commitment,
+                config.as_ref().and_then(|config| config.min_context_slot),
+            )?;
             let signatures = svm_locker
                 .get_signatures_for_address(&remote_ctx, &pubkey, config.as_ref())
                 .await?
@@ -2458,18 +2446,31 @@ impl Full for SurfpoolFullRpc {
         })
     }
 
-    fn get_first_available_block(&self, meta: Self::Metadata) -> Result<Slot> {
-        meta.with_svm_reader(|svm_reader| {
-            Ok::<_, jsonrpc_core::Error>(
-                svm_reader
-                    .blocks
-                    .keys()?
-                    .into_iter()
-                    .min()
-                    .unwrap_or_default(),
-            )
-        })?
-        .map_err(Into::into)
+    fn get_first_available_block(&self, meta: Self::Metadata) -> BoxFuture<Result<Slot>> {
+        let SurfnetRpcContext {
+            svm_locker,
+            remote_ctx,
+        } = match meta.get_rpc_context(()) {
+            Ok(res) => res,
+            Err(e) => return e.into(),
+        };
+
+        Box::pin(async move {
+            // `getBlock` serves every slot from the first local slot on, and forwards the ones
+            // before it to the datasource, so on a fork the datasource's floor counts too, unless it
+            // has since pruned past the fork.
+            let first_local_slot = svm_locker.get_first_local_slot().unwrap_or_default();
+            if let Some((remote_client, _)) = remote_ctx {
+                remote_client
+                    .client
+                    .get_first_available_block()
+                    .await
+                    .map(|first| first.min(first_local_slot))
+                    .map_err(|e| SurfpoolError::client_error(e).into())
+            } else {
+                Ok(first_local_slot)
+            }
+        })
     }
 
     fn get_latest_blockhash(
@@ -2482,36 +2483,13 @@ impl Full for SurfpoolFullRpc {
         let config = config.unwrap_or_default();
         let commitment = config.commitment.unwrap_or_default();
 
-        let committed_latest_slot = svm_locker.get_slot_for_commitment(&commitment);
-        if let Some(min_context_slot) = config.min_context_slot {
-            if committed_latest_slot < min_context_slot {
-                return Err(RpcCustomError::MinContextSlotNotReached {
-                    context_slot: min_context_slot,
-                }
-                .into());
-            }
-        }
-
-        let (blockhash, last_valid_block_height) = svm_locker.with_svm_reader(|svm_reader| {
-            let blockhash = svm_reader
-                .blockhash_for_commitment(&commitment)
-                .unwrap_or_else(|| svm_reader.latest_blockhash());
-            let age = svm_reader.blockhash_age(&blockhash).unwrap_or(0);
-            let minted_at_block_height = svm_reader
-                .latest_epoch_info
-                .block_height
-                .saturating_sub(age);
-            (
-                blockhash,
-                minted_at_block_height + MAX_RECENT_BLOCKHASHES_STANDARD as u64,
-            )
-        });
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(svm_locker.get_latest_absolute_slot()),
-            value: RpcBlockhash {
+        svm_locker.with_svm_reader(|svm_reader| {
+            let read = svm_reader.read_slot(Some(commitment), config.min_context_slot)?;
+            let (blockhash, last_valid_block_height) = svm_reader.latest_blockhash_at(&commitment);
+            Ok(read.respond(RpcBlockhash {
                 blockhash: blockhash.to_string(),
                 last_valid_block_height,
-            },
+            }))
         })
     }
 
@@ -2528,24 +2506,14 @@ impl Full for SurfpoolFullRpc {
 
         let svm_locker = meta.get_svm_locker()?;
 
-        let committed_latest_slot =
-            svm_locker.get_slot_for_commitment(&config.commitment.unwrap_or_default());
-
-        let is_valid =
-            svm_locker.with_svm_reader(|svm_reader| svm_reader.check_blockhash_is_recent(&hash));
-
-        if let Some(min_context_slot) = config.min_context_slot {
-            if committed_latest_slot < min_context_slot {
-                return Err(RpcCustomError::MinContextSlotNotReached {
-                    context_slot: min_context_slot,
-                }
-                .into());
-            }
-        }
-
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(committed_latest_slot),
-            value: is_valid,
+        svm_locker.with_svm_reader(|svm_reader| {
+            let read = svm_reader.read_slot(config.commitment, config.min_context_slot)?;
+            // Agave checks the blockhash queue of the bank at the commitment.
+            Ok(read.respond(
+                svm_reader.check_blockhash_is_recent(&hash)
+                    && svm_reader
+                        .is_blockhash_visible_at(&hash, &config.commitment.unwrap_or_default()),
+            ))
         })
     }
 
@@ -2558,35 +2526,11 @@ impl Full for SurfpoolFullRpc {
         let (_, message) =
             decode_and_deserialize::<VersionedMessage>(encoded, TransactionBinaryEncoding::Base64)?;
 
-        let RpcContextConfig {
-            commitment,
-            min_context_slot,
-        } = config.unwrap_or_default();
-        let min_ctx_slot = min_context_slot.unwrap_or_default();
-
+        let config = config.unwrap_or_default();
         let svm_locker = meta.get_svm_locker()?;
-
-        let slot = if let Some(commitment_config) = commitment {
-            svm_locker.get_slot_for_commitment(&commitment_config)
-        } else {
-            svm_locker.get_latest_absolute_slot()
-        };
-
-        if let Some(min_slot) = min_context_slot
-            && slot < min_slot
-        {
-            return Err(RpcCustomError::MinContextSlotNotReached {
-                context_slot: min_ctx_slot,
-            }
-            .into());
-        }
-
-        let fee = svm_locker
-            .with_svm_reader(|svm_reader| svm_reader.estimate_fee_for_message(&message))?;
-
-        Ok(RpcResponse {
-            context: RpcResponseContext::new(slot),
-            value: Some(fee),
+        svm_locker.with_svm_reader(|svm_reader| {
+            let read = svm_reader.read_slot(config.commitment, config.min_context_slot)?;
+            Ok(read.respond(Some(svm_reader.estimate_fee_for_message(&message)?)))
         })
     }
 
@@ -2600,23 +2544,10 @@ impl Full for SurfpoolFullRpc {
             commitment: CommitmentLevel::Processed,
         });
 
-        meta.with_svm_reader(|svm_reader| {
-            let context_slot = match commitment_config.commitment {
-                CommitmentLevel::Processed => svm_reader.get_latest_absolute_slot(),
-                CommitmentLevel::Confirmed => {
-                    svm_reader.get_latest_absolute_slot().saturating_sub(1)
-                }
-                CommitmentLevel::Finalized => svm_reader
-                    .get_latest_absolute_slot()
-                    .saturating_sub(FINALIZATION_SLOT_THRESHOLD),
-            };
-
-            RpcResponse {
-                context: RpcResponseContext::new(context_slot),
-                value: 0,
-            }
-        })
-        .map_err(Into::into)
+        let read = meta
+            .get_svm_locker()?
+            .read_slot(Some(commitment_config), config.min_context_slot)?;
+        Ok(read.respond(0))
     }
 
     fn get_recent_prioritization_fees(
@@ -2757,11 +2688,12 @@ fn get_simulate_transaction_result(
         accounts,
         err: error.map(|e| e.into()),
         inner_instructions: if include_inner_instructions {
-            Some(transform_tx_metadata_to_ui_accounts(
-                metadata.clone(),
-                message,
-                loaded_addresses,
-            ))
+            let account_keys = AccountKeys::new(message.static_account_keys(), loaded_addresses);
+            Some(
+                map_inner_instructions(metadata.inner_instructions.clone())
+                    .map(|ix| parse_ui_inner_instructions(ix, &account_keys))
+                    .collect(),
+            )
         } else {
             None
         },
@@ -2787,17 +2719,31 @@ fn get_simulate_transaction_result(
 mod tests {
     pub const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 
-    use std::thread::JoinHandle;
+    use std::{
+        sync::{Arc, Mutex},
+        thread::JoinHandle,
+    };
 
+    use async_trait::async_trait;
     use base64::{Engine, prelude::BASE64_STANDARD};
     use bincode::Options;
-    use crossbeam_channel::Receiver;
+    use crossbeam_channel::{Receiver, Sender};
+    use solana_account::Account;
     use solana_account_decoder::{UiAccount, UiAccountData, UiAccountEncoding};
-    use solana_client::rpc_config::RpcSimulateTransactionAccountsConfig;
+    use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
+    use solana_client::{
+        client_error::Result as ClientResult,
+        nonblocking::rpc_client::RpcClient,
+        rpc_client::RpcClientConfig,
+        rpc_config::RpcSimulateTransactionAccountsConfig,
+        rpc_request::RpcRequest,
+        rpc_sender::{RpcSender, RpcTransportStats},
+    };
     use solana_commitment_config::CommitmentConfig;
     use solana_hash::Hash;
-    use solana_instruction::Instruction;
+    use solana_instruction::{AccountMeta, Instruction};
     use solana_keypair::Keypair;
+    use solana_loader_v3_interface::state::UpgradeableLoaderState;
     use solana_message::{
         AddressLookupTableAccount, MessageHeader,
         legacy::Message as LegacyMessage,
@@ -2805,6 +2751,7 @@ mod tests {
         v1::{MAX_TRANSACTION_SIZE, Message as V1Message, TransactionConfig},
     };
     use solana_pubkey::Pubkey;
+    use solana_sdk_ids::bpf_loader_upgradeable;
     use solana_signer::Signer;
     use solana_system_interface::{
         instruction::{self as system_instruction, transfer},
@@ -2816,20 +2763,85 @@ mod tests {
     };
     use solana_transaction_error::TransactionError;
     use solana_transaction_status::{
-        EncodedTransaction, EncodedTransactionWithStatusMeta, UiCompiledInstruction, UiMessage,
-        UiRawMessage, UiTransaction, UiTransactionEncoding,
+        EncodedTransaction, EncodedTransactionWithStatusMeta, TransactionDetails,
+        UiCompiledInstruction, UiMessage, UiRawMessage, UiTransaction, UiTransactionEncoding,
+        option_serializer::OptionSerializer,
     };
     use solana_transaction_status_client_types::UiTransactionConfig;
-    use surfpool_types::{SimnetCommand, TransactionConfirmationStatus};
+    use surfpool_types::{
+        BlockProductionMode, ClockCommand, ClockEvent, SimnetCommand, SimnetConfig,
+        TransactionConfirmationStatus,
+    };
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
     use crate::{
-        surfnet::{BlockHeader, BlockIdentifier, remote::SurfnetRemoteClient},
-        tests::helpers::TestSetup,
+        runloops::start_block_production_runloop,
+        surfnet::{
+            BlockHeader, INITIAL_SLOT, LEGACY_FINALIZATION_SLOT_THRESHOLD,
+            remote::SurfnetRemoteClient, svm::MAX_RECENT_BLOCKHASHES_STANDARD,
+        },
+        tests::helpers::{TestSetup, UNSANITARY_TRANSACTION_ERROR, unsanitary_transactions},
         types::{SyntheticBlockhash, TransactionWithStatusMeta},
     };
+
+    fn new_airdrop_runloop(
+        block_production_mode: BlockProductionMode,
+    ) -> (
+        TestSetup<SurfpoolFullRpc>,
+        Sender<ClockEvent>,
+        JoinHandle<std::result::Result<(), String>>,
+    ) {
+        let (commands_tx, commands_rx) = crossbeam_channel::unbounded();
+        let setup = TestSetup::new_with_mempool(SurfpoolFullRpc, commands_tx.clone());
+        let svm_locker = setup.context.svm_locker.clone();
+        let (clock_events_tx, clock_events_rx) = crossbeam_channel::unbounded();
+        let (clock_commands_tx, _clock_commands_rx) =
+            crossbeam_channel::unbounded::<ClockCommand>();
+        let simnet_config = SimnetConfig::default();
+        let runloop = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("airdrop runloop test runtime should start")
+                .block_on(async {
+                    start_block_production_runloop(
+                        clock_events_rx,
+                        clock_commands_tx,
+                        commands_rx,
+                        commands_tx,
+                        svm_locker,
+                        block_production_mode,
+                        &None,
+                        None,
+                        &simnet_config,
+                        None,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                })
+        });
+
+        (setup, clock_events_tx, runloop)
+    }
+
+    fn stop_airdrop_runloop(
+        setup: &TestSetup<SurfpoolFullRpc>,
+        clock_events_tx: Sender<ClockEvent>,
+        runloop: JoinHandle<std::result::Result<(), String>>,
+    ) {
+        let _ = setup
+            .context
+            .simnet_commands_tx
+            .send(SimnetCommand::Terminate(None));
+        drop(clock_events_tx);
+        runloop
+            .join()
+            .expect("runloop thread should not panic")
+            .expect("runloop should stop cleanly");
+    }
 
     fn build_v1_transaction(
         payer: &Pubkey,
@@ -2907,14 +2919,12 @@ mod tests {
         let setup_clone = setup.clone();
         let handle = hiro_system_kit::thread_named("send_tx")
             .spawn(move || {
-                let res = setup_clone
-                    .rpc
-                    .send_transaction(
-                        Some(setup_clone.context),
-                        bs58::encode(wincode::serialize(&tx).unwrap()).into_string(),
-                        None,
-                    )
-                    .unwrap();
+                let res = hiro_system_kit::nestable_block_on(setup_clone.rpc.send_transaction(
+                    Some(setup_clone.context),
+                    bs58::encode(wincode::serialize(&tx).unwrap()).into_string(),
+                    None,
+                ))
+                .unwrap();
 
                 res
             })
@@ -2922,6 +2932,7 @@ mod tests {
         loop {
             match mempool_rx.recv() {
                 Ok(SimnetCommand::ProcessTransaction(_, tx, status_tx, _, _)) => {
+                    let tx = into_versioned_transaction(tx);
                     let sig = tx.signatures[0];
                     assert!(
                         setup.context.svm_locker.is_transaction_pending(&sig),
@@ -3056,7 +3067,7 @@ mod tests {
 
         let wrong_comm_expected_err: Result<()> = Result::Err(
             RpcCustomError::MinContextSlotNotReached {
-                context_slot: wrong_comm_min_ctx_slot,
+                context_slot: wrong_comm_min_ctx_slot - 10,
             }
             .into(),
         );
@@ -3079,7 +3090,9 @@ mod tests {
 
         let wrong_min_slot_expected_err: Result<()> = Result::Err(
             RpcCustomError::MinContextSlotNotReached {
-                context_slot: wrong_min_slot,
+                context_slot: runloop_context
+                    .svm_locker
+                    .get_slot_for_commitment(&CommitmentConfig::finalized()),
             }
             .into(),
         );
@@ -3221,6 +3234,42 @@ mod tests {
             get_fee_for_message(&setup, &with_priority_fee),
             5_000 + 25_000
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_signatures_for_address_rejects_invalid_params() {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let bad = || Some("not-a-signature".to_string());
+
+        for config in [
+            RpcSignaturesForAddressConfig {
+                limit: Some(0),
+                ..Default::default()
+            },
+            RpcSignaturesForAddressConfig {
+                limit: Some(1001),
+                ..Default::default()
+            },
+            RpcSignaturesForAddressConfig {
+                before: bad(),
+                ..Default::default()
+            },
+            RpcSignaturesForAddressConfig {
+                until: bad(),
+                ..Default::default()
+            },
+        ] {
+            let err = setup
+                .rpc
+                .get_signatures_for_address(
+                    Some(setup.context.clone()),
+                    Pubkey::new_unique().to_string(),
+                    Some(config.clone()),
+                )
+                .await
+                .expect_err(&format!("{config:?} should be rejected"));
+            assert_eq!(err.code, jsonrpc_core::ErrorCode::InvalidParams);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3474,21 +3523,91 @@ mod tests {
             build_legacy_transaction(&payer.pubkey(), &[&payer], &[], &recent_blockhash);
         let signature = transaction.signatures[0];
 
-        let result = setup.rpc.send_transaction(
+        let result = hiro_system_kit::nestable_block_on(setup.rpc.send_transaction(
             Some(setup.context.clone()),
             bs58::encode(bincode::serialize(&transaction).unwrap()).into_string(),
             None,
-        );
+        ));
 
         assert!(result.is_err());
         assert!(!setup.context.svm_locker.is_transaction_pending(&signature));
     }
 
     #[test]
+    fn a_malformed_transaction_does_not_stop_block_production() {
+        let (setup, clock_events_tx, runloop) =
+            new_airdrop_runloop(BlockProductionMode::Transaction);
+        let payer = Keypair::new();
+        setup.context.svm_locker.with_svm_writer(|svm| {
+            svm.airdrop(&payer.pubkey(), LAMPORTS_PER_SOL)
+                .expect("payer airdrop should be accepted")
+                .expect("payer airdrop transaction should succeed");
+        });
+        let recent_blockhash = setup
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+        let send = |transaction: &VersionedTransaction| {
+            hiro_system_kit::nestable_block_on(setup.rpc.send_transaction(
+                Some(setup.context.clone()),
+                bs58::encode(bincode::serialize(transaction).unwrap()).into_string(),
+                Some(SurfpoolRpcSendTransactionConfig {
+                    base: RpcSendTransactionConfig {
+                        skip_preflight: true,
+                        ..RpcSendTransactionConfig::default()
+                    },
+                    skip_sig_verify: None,
+                }),
+            ))
+        };
+
+        for transaction in unsanitary_transactions(&payer, recent_blockhash) {
+            let error = send(&transaction).expect_err("an unsanitary transaction must be refused");
+            assert_eq!(error.code, jsonrpc_core::ErrorCode::InvalidParams);
+            assert_eq!(error.message, UNSANITARY_TRANSACTION_ERROR);
+        }
+        let landed = send(&build_legacy_transaction(
+            &payer.pubkey(),
+            &[&payer],
+            &[transfer(&payer.pubkey(), &Pubkey::new_unique(), 1_000_000)],
+            &recent_blockhash,
+        ));
+
+        stop_airdrop_runloop(&setup, clock_events_tx, runloop);
+        assert!(
+            landed.is_ok(),
+            "the runloop should still process transactions, got {landed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn simulate_transaction_refuses_an_unsanitary_transaction_as_agave_does() {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let recent_blockhash = setup
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+
+        for transaction in unsanitary_transactions(&Keypair::new(), recent_blockhash) {
+            let error = setup
+                .rpc
+                .simulate_transaction(
+                    Some(setup.context.clone()),
+                    bs58::encode(bincode::serialize(&transaction).unwrap()).into_string(),
+                    None,
+                )
+                .await
+                .expect_err("an unsanitary transaction must be refused");
+            assert_eq!(error.code, jsonrpc_core::ErrorCode::InvalidParams);
+            assert_eq!(error.message, UNSANITARY_TRANSACTION_ERROR);
+        }
+    }
+
+    #[test]
     fn test_request_airdrop() {
         let pk = Pubkey::new_unique();
         let lamports = 1_000_000;
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
         let res = setup
             .rpc
             .request_airdrop(Some(setup.context.clone()), pk.to_string(), lamports, None)
@@ -3516,6 +3635,143 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "transaction is not found in the history"
+        );
+    }
+
+    #[test]
+    fn request_airdrop_produces_blocks_only_in_transaction_mode() {
+        let (transaction_setup, transaction_clock_tx, transaction_runloop) =
+            new_airdrop_runloop(BlockProductionMode::Transaction);
+        let transaction_start_slot = transaction_setup
+            .context
+            .svm_locker
+            .0
+            .blocking_read()
+            .latest_epoch_info
+            .absolute_slot;
+        let airdrop_signature = transaction_setup
+            .rpc
+            .request_airdrop(
+                Some(transaction_setup.context.clone()),
+                Pubkey::new_unique().to_string(),
+                LAMPORTS_PER_SOL,
+                None,
+            )
+            .expect("successful requestAirdrop should succeed");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let finalized = loop {
+            if !transaction_setup
+                .context
+                .svm_locker
+                .has_transactions_pending_finalization()
+            {
+                break true;
+            }
+            if transaction_runloop.is_finished() || std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        stop_airdrop_runloop(
+            &transaction_setup,
+            transaction_clock_tx,
+            transaction_runloop,
+        );
+        assert!(
+            finalized,
+            "a successful airdrop should finalize in transaction mode"
+        );
+        let airdrop_block = transaction_setup
+            .context
+            .svm_locker
+            .0
+            .blocking_read()
+            .blocks
+            .get(&transaction_start_slot)
+            .unwrap()
+            .expect("the airdrop should be confirmed in the first produced block");
+        assert_eq!(
+            airdrop_block.signatures,
+            vec![Signature::from_str(&airdrop_signature).unwrap()],
+            "the first produced block should contain only the airdrop"
+        );
+        assert_eq!(
+            transaction_setup
+                .context
+                .svm_locker
+                .0
+                .blocking_read()
+                .latest_epoch_info
+                .absolute_slot,
+            transaction_start_slot
+                + transaction_setup
+                    .context
+                    .svm_locker
+                    .with_svm_reader(|svm| svm.finalization_slot_threshold()),
+            "a successful airdrop should produce blocks through finalization in transaction mode"
+        );
+
+        let (rejected_setup, rejected_clock_tx, rejected_runloop) =
+            new_airdrop_runloop(BlockProductionMode::Transaction);
+        let rejected_start_slot = rejected_setup
+            .context
+            .svm_locker
+            .0
+            .blocking_read()
+            .latest_epoch_info
+            .absolute_slot;
+        let rejected = rejected_setup
+            .rpc
+            .request_airdrop(
+                Some(rejected_setup.context.clone()),
+                Pubkey::new_unique().to_string(),
+                0,
+                None,
+            )
+            .expect_err("rejected requestAirdrop should return an RPC error");
+        assert_eq!(rejected.code, jsonrpc_core::ErrorCode::InvalidParams);
+        stop_airdrop_runloop(&rejected_setup, rejected_clock_tx, rejected_runloop);
+        assert_eq!(
+            rejected_setup
+                .context
+                .svm_locker
+                .0
+                .blocking_read()
+                .latest_epoch_info
+                .absolute_slot,
+            rejected_start_slot,
+            "a rejected airdrop should not confirm a block"
+        );
+
+        let (manual_setup, manual_clock_tx, manual_runloop) =
+            new_airdrop_runloop(BlockProductionMode::Manual);
+        let manual_start_slot = manual_setup
+            .context
+            .svm_locker
+            .0
+            .blocking_read()
+            .latest_epoch_info
+            .absolute_slot;
+        manual_setup
+            .rpc
+            .request_airdrop(
+                Some(manual_setup.context.clone()),
+                Pubkey::new_unique().to_string(),
+                LAMPORTS_PER_SOL,
+                None,
+            )
+            .expect("successful manual-mode requestAirdrop should succeed");
+        stop_airdrop_runloop(&manual_setup, manual_clock_tx, manual_runloop);
+        assert_eq!(
+            manual_setup
+                .context
+                .svm_locker
+                .0
+                .blocking_read()
+                .latest_epoch_info
+                .absolute_slot,
+            manual_start_slot,
+            "a successful airdrop should not confirm a block in manual mode"
         );
     }
 
@@ -3591,7 +3847,7 @@ mod tests {
         let payer = Keypair::new();
         let pk = Pubkey::new_unique();
         let lamports = LAMPORTS_PER_SOL;
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
         let recent_blockhash = setup
             .context
             .svm_locker
@@ -3699,7 +3955,7 @@ mod tests {
         let payer = Keypair::new();
         let pk = Pubkey::new_unique();
         let lamports = LAMPORTS_PER_SOL;
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
         setup
             .context
             .svm_locker
@@ -3769,7 +4025,7 @@ mod tests {
         let payer = Keypair::new();
         let pk = Pubkey::new_unique();
         let lamports = LAMPORTS_PER_SOL;
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
         let recent_blockhash = setup
             .context
             .svm_locker
@@ -3824,6 +4080,110 @@ mod tests {
         );
     }
 
+    /// SIMD-0186, as Agave's `load_transaction_accounts` counts it: each loaded account costs 64
+    /// bytes plus its data (nothing if it does not exist), a loader-v3 program also costs its
+    /// programdata, and each address lookup table costs a flat 8248 bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_simulate_transaction_loaded_accounts_data_size() {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let payer = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let (program, programdata, table) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let program_data = bincode::serialize(&UpgradeableLoaderState::Program {
+            programdata_address: programdata,
+        })
+        .unwrap();
+        let programdata_len = 1_000;
+        let system_program_len = setup.context.svm_locker.with_svm_writer(|svm| {
+            let account = |owner, data| Account {
+                lamports: LAMPORTS_PER_SOL,
+                data,
+                owner,
+                executable: false,
+                rent_epoch: 0,
+            };
+            svm.set_account(&payer.pubkey(), account(system_program::id(), vec![]))
+                .unwrap();
+            // Not executable, so the surfnet does not load it as a program; SIMD-0186 counts
+            // its programdata all the same.
+            svm.set_account(
+                &program,
+                account(bpf_loader_upgradeable::id(), program_data.clone()),
+            )
+            .unwrap();
+            svm.set_account(
+                &programdata,
+                account(bpf_loader_upgradeable::id(), vec![0; programdata_len]),
+            )
+            .unwrap();
+            let lookup_table = AddressLookupTable {
+                meta: LookupTableMeta::default(),
+                addresses: vec![recipient].into(),
+            };
+            svm.set_account(
+                &table,
+                account(
+                    solana_address_lookup_table_interface::program::id(),
+                    lookup_table.serialize_for_tests().unwrap(),
+                ),
+            )
+            .unwrap();
+            svm.get_account(&system_program::id())
+                .unwrap()
+                .unwrap()
+                .data
+                .len()
+        });
+
+        let mut transfer = system_instruction::transfer(&payer.pubkey(), &recipient, 1_000_000);
+        transfer
+            .accounts
+            .push(AccountMeta::new_readonly(program, false));
+        let blockhash = setup
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+        let message = V0Message::try_compile(
+            &payer.pubkey(),
+            &[transfer],
+            &[AddressLookupTableAccount {
+                key: table,
+                addresses: vec![recipient],
+            }],
+            blockhash,
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
+
+        let simulation = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context),
+                bs58::encode(bincode::serialize(&tx).unwrap()).into_string(),
+                Some(RpcSimulateTransactionConfig {
+                    sig_verify: false,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        // The recipient does not exist, so it costs nothing.
+        let expected = 64 // payer, which holds no data
+            + (64 + system_program_len) // invoked program
+            + (64 + program_data.len()) // loader-v3 program ...
+            + (64 + programdata_len) // ... and its programdata
+            + 8248; // the lookup table
+        assert_eq!(
+            simulation.value.loaded_accounts_data_size,
+            Some(expected as u32)
+        );
+    }
+
     #[test_case(TransactionVersion::Legacy(Legacy::Legacy) ; "Legacy transactions")]
     #[test_case(TransactionVersion::Number(0) ; "V0 transactions")]
     #[test_case(TransactionVersion::Number(1) ; "V1 transactions")]
@@ -3832,15 +4192,22 @@ mod tests {
         let payer = Keypair::new();
         let pk = Pubkey::new_unique();
         let lamports = LAMPORTS_PER_SOL;
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
         let recent_blockhash = setup
             .context
             .svm_locker
             .with_svm_reader(|svm_reader| svm_reader.latest_blockhash());
-        let block_height = setup
-            .context
-            .svm_locker
-            .with_svm_reader(|svm_reader| svm_reader.latest_epoch_info.block_height);
+        let latest = setup
+            .rpc
+            .get_latest_blockhash(
+                Some(setup.context.clone()),
+                Some(RpcContextConfig {
+                    commitment: Some(CommitmentConfig::processed()),
+                    min_context_slot: None,
+                }),
+            )
+            .unwrap()
+            .value;
         let bad_blockhash = Hash::new_unique();
 
         let _ = setup
@@ -3919,12 +4286,11 @@ mod tests {
             simulation_res.value.err, None,
             "Unexpected simulation error"
         );
+        // As on a validator, the replacement is valid for exactly as long as `getLatestBlockhash`
+        // says the same blockhash is.
         assert_eq!(
             simulation_res.value.replacement_blockhash,
-            Some(RpcBlockhash {
-                blockhash: recent_blockhash.to_string(),
-                last_valid_block_height: block_height
-            }),
+            Some(latest),
             "Replacement blockhash should be the latest blockhash"
         );
     }
@@ -3935,7 +4301,7 @@ mod tests {
 
         let res = setup
             .rpc
-            .get_block(Some(setup.context), FINALIZATION_SLOT_THRESHOLD, None)
+            .get_block(Some(setup.context), INITIAL_SLOT, None)
             .await
             .unwrap();
 
@@ -3964,7 +4330,7 @@ mod tests {
 
         let res = setup
             .rpc
-            .get_block_time(Some(setup.context), FINALIZATION_SLOT_THRESHOLD)
+            .get_block_time(Some(setup.context), INITIAL_SLOT)
             .await
             .unwrap();
 
@@ -4010,7 +4376,7 @@ mod tests {
         let payer = Keypair::new();
         let pk = Pubkey::new_unique();
         let lamports = LAMPORTS_PER_SOL;
-        let mut setup = TestSetup::new(SurfpoolFullRpc);
+        let mut setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
         let recent_blockhash = setup
             .context
             .svm_locker
@@ -4145,60 +4511,94 @@ mod tests {
         );
     }
 
+    /// The first available block is the lowest slot `getBlock` serves. A block stored at a later
+    /// slot must not move it: the slots before that block are empty, not purged.
     #[tokio::test(flavor = "multi_thread")]
-    #[allow(deprecated)]
     async fn test_get_first_available_block() {
         let setup = TestSetup::new(SurfpoolFullRpc);
+        insert_test_blocks(&setup, vec![100]);
 
-        {
-            let mut svm_writer = setup.context.svm_locker.0.write().await;
+        let first = setup
+            .rpc
+            .get_first_available_block(Some(setup.context.clone()))
+            .await
+            .unwrap();
+        let block_at = |slot| setup.rpc.get_block(Some(setup.context.clone()), slot, None);
 
-            let previous_chain_tip = svm_writer.chain_tip.clone();
+        assert_eq!(
+            (
+                block_at(first).await.map(|block| block.is_some()),
+                block_at(first - 1).await.map(|block| block.is_some()),
+            ),
+            (Ok(true), Err(SurfpoolError::slot_too_old(first - 1).into()))
+        );
+    }
 
-            let latest_entries = svm_writer
-                .inner
-                .get_sysvar::<solana_sysvar::recent_blockhashes::RecentBlockhashes>(
-            );
-            let latest_entry = latest_entries.first().unwrap();
+    /// Answers every request with its slot, recording which method was asked.
+    struct FirstAvailableBlockIs(Slot, Arc<Mutex<Vec<RpcRequest>>>);
 
-            svm_writer.chain_tip = BlockIdentifier::new(
-                svm_writer.chain_tip.index + 1,
-                latest_entry.blockhash.to_string().as_str(),
-            );
-
-            let hash = svm_writer.chain_tip.hash.clone();
-            let block_height = svm_writer.chain_tip.index;
-            let parent_slot = svm_writer.get_latest_absolute_slot();
-
-            svm_writer
-                .blocks
-                .store(
-                    parent_slot,
-                    BlockHeader {
-                        hash,
-                        previous_blockhash: previous_chain_tip.hash.clone(),
-                        block_time: chrono::Utc::now().timestamp_millis(),
-                        block_height,
-                        parent_slot,
-                        signatures: Vec::new(),
-                    },
-                )
-                .unwrap();
+    #[async_trait]
+    impl RpcSender for FirstAvailableBlockIs {
+        async fn send(
+            &self,
+            request: RpcRequest,
+            _params: serde_json::Value,
+        ) -> ClientResult<serde_json::Value> {
+            self.1.lock().unwrap().push(request);
+            Ok(serde_json::json!(self.0))
         }
 
-        let res = setup
-            .rpc
-            .get_first_available_block(Some(setup.context))
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            RpcTransportStats::default()
+        }
+
+        fn url(&self) -> String {
+            "http://first-available-block.example".to_string()
+        }
+    }
+
+    /// `getBlock` forwards the slots before the fork to the datasource and serves the rest itself,
+    /// so the first available block is the lower of the datasource's and the first local slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_first_available_block_from_the_datasource() {
+        let first_local_slot = TestSetup::new(SurfpoolFullRpc)
+            .context
+            .svm_locker
+            .get_first_local_slot()
             .unwrap();
 
-        assert_eq!(res, 123);
+        // Before the fork, and pruned past it.
+        for (datasource_first, expected) in [(7, 7), (1_000, first_local_slot)] {
+            let requests = Arc::new(Mutex::new(vec![]));
+            let mut setup = TestSetup::new(SurfpoolFullRpc);
+            setup.context.remote_rpc_client = Some(SurfnetRemoteClient {
+                client: RpcClient::new_sender(
+                    FirstAvailableBlockIs(datasource_first, Arc::clone(&requests)),
+                    RpcClientConfig::default(),
+                )
+                .into(),
+            });
+
+            let first = setup
+                .rpc
+                .get_first_available_block(Some(setup.context))
+                .await;
+
+            assert_eq!(
+                (first, requests.lock().unwrap().clone()),
+                (Ok(expected), vec![RpcRequest::GetFirstAvailableBlock])
+            );
+        }
     }
 
     #[test]
     fn test_get_latest_blockhash() {
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_features(
+            SurfpoolFullRpc,
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id()),
+        );
 
-        confirm_blocks(&setup, FINALIZATION_SLOT_THRESHOLD);
+        confirm_blocks(&setup, 1);
 
         // processed commitment
         {
@@ -4287,11 +4687,10 @@ mod tests {
                 .get_latest_blockhash(&commitment)
                 .unwrap();
 
-            // The finalized blockhash is 30 blocks old, so it expires 30 blocks sooner.
+            // Alpenglow exposes the same blockhash at confirmed and finalized.
             let current_block_height = setup.context.svm_locker.get_epoch_info().block_height;
-            let expected_last_valid_block_height = current_block_height
-                - (FINALIZATION_SLOT_THRESHOLD - 1)
-                + MAX_RECENT_BLOCKHASHES_STANDARD as u64;
+            let expected_last_valid_block_height =
+                current_block_height + MAX_RECENT_BLOCKHASHES_STANDARD as u64;
 
             assert_eq!(
                 res.value.blockhash,
@@ -4307,7 +4706,10 @@ mod tests {
 
     #[test]
     fn test_get_latest_blockhash_finalized_trails_the_tip_across_empty_slots() {
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_features(
+            SurfpoolFullRpc,
+            surfpool_types::SvmFeatureConfig::new().disable(agave_feature_set::alpenglow::id()),
+        );
         let latest_blockhash = |commitment: CommitmentConfig| {
             setup
                 .rpc
@@ -4323,11 +4725,11 @@ mod tests {
                 .blockhash
         };
 
-        confirm_blocks(&setup, FINALIZATION_SLOT_THRESHOLD);
+        confirm_blocks(&setup, LEGACY_FINALIZATION_SLOT_THRESHOLD);
         let tip = latest_blockhash(CommitmentConfig::confirmed());
 
         // No transaction lands, so none of these slots is stored as a block.
-        confirm_blocks(&setup, FINALIZATION_SLOT_THRESHOLD - 2);
+        confirm_blocks(&setup, LEGACY_FINALIZATION_SLOT_THRESHOLD - 2);
         assert_ne!(latest_blockhash(CommitmentConfig::finalized()), tip);
         confirm_blocks(&setup, 1);
         assert_eq!(latest_blockhash(CommitmentConfig::finalized()), tip);
@@ -4338,8 +4740,12 @@ mod tests {
     async fn test_send_transaction_preflights_blockhash_at_preflight_commitment() {
         let payer = Keypair::new();
         let (mempool_tx, mempool_rx) = crossbeam_channel::unbounded();
-        let setup = TestSetup::new_with_mempool(SurfpoolFullRpc, mempool_tx);
-        confirm_blocks(&setup, FINALIZATION_SLOT_THRESHOLD);
+        let mut setup = TestSetup::new_with_features(
+            SurfpoolFullRpc,
+            surfpool_types::SvmFeatureConfig::new().disable(agave_feature_set::alpenglow::id()),
+        );
+        setup.context.simnet_commands_tx = mempool_tx;
+        confirm_blocks(&setup, LEGACY_FINALIZATION_SLOT_THRESHOLD);
 
         let confirmed_blockhash = setup
             .rpc
@@ -4371,9 +4777,11 @@ mod tests {
         let (setup_clone, encoded_clone) = (setup.clone(), encoded.clone());
         let rejected = hiro_system_kit::thread_named("send_tx_default_preflight")
             .spawn(move || {
-                setup_clone
-                    .rpc
-                    .send_transaction(Some(setup_clone.context), encoded_clone, None)
+                hiro_system_kit::nestable_block_on(setup_clone.rpc.send_transaction(
+                    Some(setup_clone.context),
+                    encoded_clone,
+                    None,
+                ))
             })
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -4405,9 +4813,11 @@ mod tests {
         let setup_clone = setup.clone();
         let handle = hiro_system_kit::thread_named("send_tx_confirmed_preflight")
             .spawn(move || {
-                setup_clone
-                    .rpc
-                    .send_transaction(Some(setup_clone.context), encoded, Some(config))
+                hiro_system_kit::nestable_block_on(setup_clone.rpc.send_transaction(
+                    Some(setup_clone.context),
+                    encoded,
+                    Some(config),
+                ))
             })
             .unwrap();
         let Ok(SimnetCommand::ProcessTransaction(_, _, status_tx, _, _)) = mempool_rx.recv() else {
@@ -4426,8 +4836,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_recent_prioritization_fees() {
-        let (mempool_tx, mempool_rx) = crossbeam_channel::unbounded();
-        let setup = TestSetup::new_with_mempool(SurfpoolFullRpc, mempool_tx);
+        let (setup, mempool_rx) =
+            TestSetup::new_with_serial_vm_executor_and_mempool(SurfpoolFullRpc);
 
         let recent_blockhash = setup
             .context
@@ -4553,6 +4963,245 @@ mod tests {
         );
     }
 
+    /// Airdrops to a payer, then lands one successful and one failed transfer in a
+    /// confirmed block. Returns the airdrop, success and failure signatures and the slot.
+    async fn confirmed_transfers(
+        setup: &mut TestSetup<SurfpoolFullRpc>,
+    ) -> (Signature, Signature, Signature, Slot) {
+        let payer = Keypair::new();
+        let airdrop = setup
+            .rpc
+            .request_airdrop(
+                Some(setup.context.clone()),
+                payer.pubkey().to_string(),
+                2 * LAMPORTS_PER_SOL,
+                None,
+            )
+            .unwrap();
+        let blockhash = setup
+            .context
+            .svm_locker
+            .with_svm_reader(|svm_reader| svm_reader.latest_blockhash());
+        let transfer = |lamports| {
+            build_legacy_transaction(
+                &payer.pubkey(),
+                &[&payer.insecure_clone()],
+                &[system_instruction::transfer(
+                    &payer.pubkey(),
+                    &Pubkey::new_unique(),
+                    lamports,
+                )],
+                &blockhash,
+            )
+        };
+        let ok = transfer(LAMPORTS_PER_SOL);
+        let failed = transfer(10 * LAMPORTS_PER_SOL);
+        setup.process_txs(vec![ok.clone(), failed.clone()]).await;
+        setup
+            .context
+            .svm_locker
+            .confirm_current_block(&None)
+            .await
+            .unwrap();
+        let slot = setup.context.svm_locker.with_svm_reader(|svm_reader| {
+            svm_reader
+                .transactions
+                .get(&ok.signatures[0].to_string())
+                .unwrap()
+                .unwrap()
+                .expect_processed()
+                .0
+                .slot
+        });
+        (
+            Signature::from_str(&airdrop).unwrap(),
+            ok.signatures[0],
+            failed.signatures[0],
+            slot,
+        )
+    }
+
+    fn is_json_raw(tx: &EncodedTransactionWithStatusMeta) -> bool {
+        matches!(
+            &tx.transaction,
+            EncodedTransaction::Json(UiTransaction {
+                message: UiMessage::Raw(_),
+                ..
+            })
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_block_defaults_to_json_encoding() {
+        let mut setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
+        let (_, _, _, slot) = confirmed_transfers(&mut setup).await;
+
+        let block = setup
+            .rpc
+            .get_block(
+                Some(setup.context),
+                slot,
+                Some(RpcEncodingConfigWrapper::Current(Some(RpcBlockConfig {
+                    commitment: Some(CommitmentConfig::confirmed()),
+                    max_supported_transaction_version: Some(0),
+                    ..RpcBlockConfig::default()
+                }))),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let txs = block.transactions.unwrap();
+        assert!(!txs.is_empty());
+        assert!(txs.iter().all(is_json_raw), "{txs:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_transaction_local_defaults_to_json_encoding() {
+        let mut setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
+        let (_, ok, _, _) = confirmed_transfers(&mut setup).await;
+
+        let result = setup
+            .context
+            .svm_locker
+            .get_transaction_local(&ok, &RpcTransactionConfig::default())
+            .unwrap();
+
+        let GetTransactionResult::FoundTransaction(_, tx, _) = result else {
+            panic!("transaction not found");
+        };
+        assert!(is_json_raw(&tx.transaction), "{tx:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_stored_transactions_omit_empty_return_data() {
+        let mut setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
+        let (airdrop, ok, failed, _) = confirmed_transfers(&mut setup).await;
+
+        for signature in [airdrop, ok, failed] {
+            let tx = setup
+                .rpc
+                .get_transaction(
+                    Some(setup.context.clone()),
+                    signature.to_string(),
+                    Some(RpcEncodingConfigWrapper::Current(Some(
+                        get_default_transaction_config(),
+                    ))),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let meta = tx.transaction.meta.unwrap();
+            assert_eq!(meta.return_data, OptionSerializer::Skip, "{signature}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_block_transaction_details_and_rewards() {
+        let mut setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
+        let (_, ok, failed, slot) = confirmed_transfers(&mut setup).await;
+
+        let get_block = |transaction_details, rewards| {
+            setup.rpc.get_block(
+                Some(setup.context.clone()),
+                slot,
+                Some(RpcEncodingConfigWrapper::Current(Some(RpcBlockConfig {
+                    transaction_details: Some(transaction_details),
+                    rewards,
+                    max_supported_transaction_version: Some(0),
+                    commitment: Some(CommitmentConfig::confirmed()),
+                    ..RpcBlockConfig::default()
+                }))),
+            )
+        };
+
+        let full = get_block(TransactionDetails::Full, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.rewards, Some(vec![]));
+        assert_eq!(full.signatures, None);
+        let full_signatures: Vec<String> = full
+            .transactions
+            .unwrap()
+            .into_iter()
+            .map(|tx| match tx.transaction {
+                EncodedTransaction::Json(tx) => tx.signatures[0].clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(full_signatures.contains(&ok.to_string()));
+        assert!(full_signatures.contains(&failed.to_string()));
+
+        let signatures = get_block(TransactionDetails::Signatures, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(signatures.transactions, None);
+        assert_eq!(signatures.signatures, Some(full_signatures.clone()));
+
+        let accounts = get_block(TransactionDetails::Accounts, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let accounts = accounts.transactions.unwrap();
+        assert_eq!(accounts.len(), full_signatures.len());
+        assert!(
+            accounts
+                .iter()
+                .all(|tx| matches!(tx.transaction, EncodedTransaction::Accounts(_)))
+        );
+
+        let none = get_block(TransactionDetails::None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((none.transactions, none.signatures), (None, None));
+
+        let no_rewards = get_block(TransactionDetails::Full, Some(false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(no_rewards.rewards, None);
+        assert!(
+            no_rewards
+                .transactions
+                .unwrap()
+                .iter()
+                .all(|tx| { tx.meta.as_ref().unwrap().rewards == OptionSerializer::None })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_block_signatures_come_from_block_header() {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        insert_test_blocks(&setup, 100..=110);
+        // A header signature with no stored transaction record.
+        let signature = Signature::new_unique();
+        setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            let mut header = svm_writer.blocks.get(&100).unwrap().unwrap();
+            header.signatures = vec![signature];
+            svm_writer.blocks.store(100, header).unwrap();
+        });
+
+        let block = setup
+            .rpc
+            .get_block(
+                Some(setup.context.clone()),
+                100,
+                Some(RpcEncodingConfigWrapper::Current(Some(RpcBlockConfig {
+                    transaction_details: Some(TransactionDetails::Signatures),
+                    commitment: Some(CommitmentConfig::confirmed()),
+                    ..RpcBlockConfig::default()
+                }))),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(block.transactions, None);
+        assert_eq!(block.signatures, Some(vec![signature.to_string()]));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_blocks_with_limit() {
         let setup = TestSetup::new(SurfpoolFullRpc);
@@ -4585,7 +5234,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_blocks_with_limit_commitment_levels() {
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_features(
+            SurfpoolFullRpc,
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id()),
+        );
 
         insert_test_blocks(&setup, 80..=120);
 
@@ -4625,7 +5277,7 @@ mod tests {
             .unwrap();
         assert_eq!(confirmed_result, vec![115, 116, 117, 118, 119]);
 
-        // Test finalized commitment (latest = 120 - 31 = 89)
+        // Alpenglow finalized commitment has the same latest slot as confirmed.
         let finalized_result = setup
             .rpc
             .get_blocks_with_limit(
@@ -4641,7 +5293,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(finalized_result, vec![85, 86, 87, 88, 89]);
+        assert_eq!(finalized_result, (85..95).collect::<Vec<_>>());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4689,25 +5341,17 @@ mod tests {
     async fn test_get_blocks_with_limit_large_limit() {
         let setup = TestSetup::new(SurfpoolFullRpc);
 
-        insert_test_blocks(
-            &setup,
-            FINALIZATION_SLOT_THRESHOLD..1000 + FINALIZATION_SLOT_THRESHOLD,
-        );
+        insert_test_blocks(&setup, INITIAL_SLOT..1000 + INITIAL_SLOT);
 
         let result = setup
             .rpc
-            .get_blocks_with_limit(
-                Some(setup.context.clone()),
-                FINALIZATION_SLOT_THRESHOLD,
-                1000,
-                None,
-            )
+            .get_blocks_with_limit(Some(setup.context.clone()), INITIAL_SLOT, 1000, None)
             .await
             .unwrap();
 
         assert_eq!(result.len(), 1000);
-        assert_eq!(result[0], FINALIZATION_SLOT_THRESHOLD);
-        assert_eq!(result[999], 999 + FINALIZATION_SLOT_THRESHOLD);
+        assert_eq!(result[0], INITIAL_SLOT);
+        assert_eq!(result[999], 999 + INITIAL_SLOT);
 
         for i in 1..result.len() {
             assert!(
@@ -4743,6 +5387,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_blocks_clamps_end_slot_before_checking_range() {
+        // Agave clamps the end slot to the latest slot before it checks the range.
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            svm_writer.latest_epoch_info.absolute_slot = 150;
+        });
+
+        let result = setup
+            .rpc
+            .get_blocks(
+                Some(setup.context.clone()),
+                100,
+                Some(RpcBlocksConfigWrapper::EndSlotOnly(Some(1_000_000))),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.last(), Some(&150));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_blocks_no_end_slot_caps_range() {
+        // Without an end slot, Agave returns at most the maximum range.
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            svm_writer.latest_epoch_info.absolute_slot = 600_100;
+        });
+
+        let result = setup
+            .rpc
+            .get_blocks(Some(setup.context.clone()), 100, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(result.first(), Some(&100));
+        assert_eq!(result.last(), Some(&500_100));
+        assert_eq!(result.len(), 500_001);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_get_blocks_no_end_slot() {
         let setup = TestSetup::new(SurfpoolFullRpc);
 
@@ -4771,7 +5456,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_blocks_commitment_levels() {
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_features(
+            SurfpoolFullRpc,
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id()),
+        );
 
         insert_test_blocks(&setup, 50..=100);
 
@@ -4811,7 +5499,7 @@ mod tests {
             .unwrap();
         assert_eq!(confirmed_result, vec![95, 96, 97, 98, 99]);
 
-        // finalized commitment -> latest = 100 - 31(finalization threshold)
+        // Alpenglow finalized commitment -> latest = 99
         let finalized_result = setup
             .rpc
             .get_blocks(
@@ -4827,16 +5515,59 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(finalized_result, vec![65, 66, 67, 68, 69]);
+        assert_eq!(finalized_result, (65..=99).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_blocks_config_in_place_of_end_slot() {
+        let setup = TestSetup::new_with_features(
+            SurfpoolFullRpc,
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id()),
+        );
+
+        insert_test_blocks(&setup, 50..=100);
+
+        // `[start_slot, config]`, as clients send it when there is no end slot
+        let result = setup
+            .rpc
+            .get_blocks(
+                Some(setup.context.clone()),
+                65,
+                Some(RpcBlocksConfigWrapper::ConfigOnly(Some(RpcContextConfig {
+                    commitment: Some(CommitmentConfig::finalized()),
+                    min_context_slot: None,
+                }))),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, (65..=99).collect::<Vec<_>>());
+
+        let result = setup
+            .rpc
+            .get_blocks(
+                Some(setup.context.clone()),
+                65,
+                Some(RpcBlocksConfigWrapper::ConfigOnly(Some(RpcContextConfig {
+                    commitment: Some(CommitmentConfig::processed()),
+                    min_context_slot: Some(101),
+                }))),
+                None,
+            )
+            .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_blocks_min_context_slot() {
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_features(
+            SurfpoolFullRpc,
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id()),
+        );
 
         insert_test_blocks(&setup, 100..=110);
 
-        // min_context_slot = 105 > 79, so should return MinContextSlotNotReached error
+        // Slot 110 is processed, but is newer than the finalized slot (109).
         let result = setup
             .rpc
             .get_blocks(
@@ -4845,7 +5576,7 @@ mod tests {
                 Some(RpcBlocksConfigWrapper::EndSlotOnly(Some(105))),
                 Some(RpcContextConfig {
                     commitment: Some(CommitmentConfig::finalized()),
-                    min_context_slot: Some(105),
+                    min_context_slot: Some(110),
                 }),
             )
             .await;
@@ -4895,6 +5626,56 @@ mod tests {
         assert_eq!(result, expected);
     }
 
+    #[test_case(false; "tower_bft")]
+    #[test_case(true; "alpenglow")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_blocks_leaves_out_slots_a_time_travel_skipped(alpenglow: bool) {
+        let features = if alpenglow {
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id())
+        } else {
+            surfpool_types::SvmFeatureConfig::new().disable(agave_feature_set::alpenglow::id())
+        };
+        let setup = TestSetup::new_with_features(SurfpoolFullRpc, features);
+        let last_block = setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            svm_writer.confirm_current_block().unwrap();
+            let last_block = svm_writer.get_latest_absolute_slot() - 1;
+            svm_writer.travel_to(last_block + 10).unwrap();
+            svm_writer.confirm_current_block().unwrap();
+            last_block
+        });
+        let landing = last_block + 10;
+
+        let blocks = setup
+            .rpc
+            .get_blocks(Some(setup.context.clone()), last_block, None, None)
+            .await
+            .unwrap();
+        assert_eq!(blocks, vec![last_block, landing, landing + 1]);
+
+        let skipped = last_block + 1;
+        let block_time = setup
+            .rpc
+            .get_block_time(Some(setup.context.clone()), skipped)
+            .await
+            .unwrap_err();
+        // Alpenglow has rooted the gap; TowerBFT still reports BlockNotAvailable.
+        let expected_error = if alpenglow { -32007 } else { -32004 };
+        assert_eq!(block_time.code.code(), expected_error);
+        let block = setup
+            .rpc
+            .get_block(
+                Some(setup.context.clone()),
+                skipped,
+                Some(RpcEncodingConfigWrapper::Current(Some(RpcBlockConfig {
+                    commitment: Some(CommitmentConfig::confirmed()),
+                    ..RpcBlockConfig::default()
+                }))),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(block.code.code(), expected_error);
+    }
+
     // helper to insert blocks into the SVM at specific slots
     fn confirm_blocks(setup: &TestSetup<SurfpoolFullRpc>, count: u64) {
         setup.context.svm_locker.with_svm_writer(|svm_writer| {
@@ -4911,6 +5692,8 @@ mod tests {
         let slots: Vec<u64> = slots.into_iter().collect();
         setup.context.svm_locker.with_svm_writer(|svm_writer| {
             for slot in slots.iter() {
+                // A block at every slot from 0: the block at slot `s` is the `s + 1`th, and
+                // its hash is the synthetic one of the height before it.
                 svm_writer
                     .blocks
                     .store(
@@ -4920,7 +5703,7 @@ mod tests {
                             previous_blockhash: SyntheticBlockhash::new(slot.saturating_sub(1))
                                 .to_string(),
                             block_time: chrono::Utc::now().timestamp_millis(),
-                            block_height: *slot,
+                            block_height: slot + 1,
                             parent_slot: slot.saturating_sub(1),
                             signatures: vec![],
                         },
@@ -4963,7 +5746,7 @@ mod tests {
             .rpc
             .get_blocks(
                 Some(setup.context),
-                FINALIZATION_SLOT_THRESHOLD,
+                INITIAL_SLOT,
                 Some(RpcBlocksConfigWrapper::EndSlotOnly(Some(60))),
                 None,
             )
@@ -4972,7 +5755,7 @@ mod tests {
 
         // With sparse block storage, all slots in range are returned (empty blocks reconstructed)
         // local_min is now 0, so slots 10-60 are all within local range
-        let expected: Vec<Slot> = (FINALIZATION_SLOT_THRESHOLD..=60).collect();
+        let expected: Vec<Slot> = (INITIAL_SLOT..=60).collect();
         assert_eq!(
             result, expected,
             "Should return all local blocks in range including reconstructed empty blocks"
@@ -4997,7 +5780,7 @@ mod tests {
             "Stored blocks minimum should be slot 50"
         );
 
-        let start_slot = FINALIZATION_SLOT_THRESHOLD;
+        let start_slot = INITIAL_SLOT;
         // case 1: request blocks 31-40 (entirely "before" stored blocks, but within reconstructible range)
         // With sparse storage, local_min is 0, so slots 31-40 are all within local range
         let result = setup
@@ -5090,7 +5873,7 @@ mod tests {
         });
         assert_eq!(stored_min, Some(100), "Stored blocks minimum should be 100");
         assert_eq!(latest_slot, 200, "Latest slot should be 200");
-        let start_slot = FINALIZATION_SLOT_THRESHOLD;
+        let start_slot = INITIAL_SLOT;
         // Case 1: slots start_slot-50 - with sparse storage, all slots in range are returned
         let result = setup
             .rpc
@@ -5167,7 +5950,8 @@ mod tests {
 
     #[test]
     fn test_get_cluster_nodes() {
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let mut setup = TestSetup::new(SurfpoolFullRpc);
+        setup.context.rpc_config.tpu_quic_port = 8004;
 
         let cluster_nodes = setup.rpc.get_cluster_nodes(Some(setup.context)).unwrap();
 
@@ -5237,7 +6021,7 @@ mod tests {
         let expected_slot = setup.context.svm_locker.with_svm_reader(|svm_reader| {
             svm_reader
                 .get_latest_absolute_slot()
-                .saturating_sub(FINALIZATION_SLOT_THRESHOLD)
+                .saturating_sub(svm_reader.finalization_slot_threshold())
         });
 
         assert_eq!(result.context.slot, expected_slot);
@@ -5352,7 +6136,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_is_blockhash_valid_commitment_and_context_slot() {
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let setup = TestSetup::new_with_features(
+            SurfpoolFullRpc,
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id()),
+        );
 
         // Set up some block history to test commitment levels
         insert_test_blocks(&setup, 70..=100);
@@ -5398,7 +6185,7 @@ mod tests {
         assert_eq!(confirmed_result.value, true);
         assert_eq!(confirmed_result.context.slot, 99);
 
-        // Test finalized commitment (should use slot = 100 - 31 = 69)
+        // Alpenglow finalized commitment uses the confirmed slot (99).
         let finalized_result = setup
             .rpc
             .is_blockhash_valid(
@@ -5414,7 +6201,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(finalized_result.value, true);
-        assert_eq!(finalized_result.context.slot, 69);
+        assert_eq!(finalized_result.context.slot, 99);
 
         // Test min_context_slot validation - should succeed when slot is high enough
         let min_context_success = setup
@@ -5441,7 +6228,7 @@ mod tests {
                 commitment: Some(CommitmentConfig {
                     commitment: CommitmentLevel::Finalized,
                 }),
-                min_context_slot: Some(80),
+                min_context_slot: Some(100),
             }),
         );
 
@@ -5484,7 +6271,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_minimum_ledger_slot_finds_minimum() {
-        // With sparse block storage, minimum ledger slot is always FINALIZATION_SLOT_THRESHOLD for local surfnets
+        // With sparse block storage, minimum ledger slot is always INITIAL_SLOT for local surfnets
         let setup = TestSetup::new(SurfpoolFullRpc);
 
         insert_test_blocks(&setup, vec![500, 100, 1000, 50, 750]);
@@ -5498,8 +6285,8 @@ mod tests {
         // With sparse block storage, get_first_local_slot() returns 0 since all
         // blocks from slot 0 can be reconstructed on-the-fly
         assert_eq!(
-            result, FINALIZATION_SLOT_THRESHOLD,
-            "Should return FINALIZATION_SLOT_THRESHOLD since empty blocks can be reconstructed from that slot"
+            result, INITIAL_SLOT,
+            "Should return INITIAL_SLOT since empty blocks can be reconstructed from that slot"
         );
     }
 
@@ -5601,17 +6388,18 @@ mod tests {
             let setup_clone = setup.clone();
             let handle = hiro_system_kit::thread_named("send_tx_skip_verify")
                 .spawn(move || {
-                    setup_clone.rpc.send_transaction(
+                    hiro_system_kit::nestable_block_on(setup_clone.rpc.send_transaction(
                         Some(setup_clone.context),
                         tx_encoded,
                         Some(config),
-                    )
+                    ))
                 })
                 .unwrap();
 
             loop {
                 match mempool_rx.recv() {
                     Ok(SimnetCommand::ProcessTransaction(_, tx, status_tx, _, _)) => {
+                        let tx = into_versioned_transaction(tx);
                         let mut writer = setup.context.svm_locker.0.write().await;
                         let slot = writer.get_latest_absolute_slot();
                         writer.transactions_queued_for_confirmation.push_back((
@@ -5742,7 +6530,7 @@ mod tests {
             let payer = Keypair::new();
             let recipient = Pubkey::new_unique();
             let lamports = LAMPORTS_PER_SOL;
-            let setup = TestSetup::new(SurfpoolFullRpc);
+            let setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
 
             let _ = setup
                 .rpc
@@ -5794,7 +6582,7 @@ mod tests {
             let payer = Keypair::new();
             let recipient = Pubkey::new_unique();
             let lamports = LAMPORTS_PER_SOL;
-            let setup = TestSetup::new(SurfpoolFullRpc);
+            let setup = TestSetup::new_with_serial_vm_executor(SurfpoolFullRpc);
 
             setup
                 .context
@@ -5842,5 +6630,284 @@ mod tests {
 
             assert_eq!(simulation_res.value.err, None);
         }
+    }
+
+    /// A validator reads the blockhash and the context slot from one bank, so the context slot
+    /// and `lastValidBlockHeight` keep one offset while blocks are produced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn latest_blockhash_and_its_context_slot_come_from_one_read() {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let locker = setup.context.svm_locker.clone();
+        for _ in 0..3 {
+            locker.confirm_current_block(&None).await.unwrap();
+        }
+        let ctx = || Some(setup.context.clone());
+        let processed = Some(RpcContextConfig {
+            commitment: Some(CommitmentConfig::processed()),
+            min_context_slot: None,
+        });
+        let offset = |response: RpcResponse<RpcBlockhash>| {
+            response.value.last_valid_block_height as i64 - response.context.slot as i64
+        };
+        let expected = offset(setup.rpc.get_latest_blockhash(ctx(), processed).unwrap());
+
+        let producer = tokio::spawn(async move {
+            for _ in 0..300 {
+                locker.confirm_current_block(&None).await.unwrap();
+            }
+        });
+        let mut offsets = std::collections::BTreeSet::new();
+        loop {
+            offsets.insert(offset(
+                setup.rpc.get_latest_blockhash(ctx(), processed).unwrap(),
+            ));
+            if producer.is_finished() {
+                break;
+            }
+        }
+        producer.await.unwrap();
+        assert_eq!(offsets, [expected].into());
+    }
+
+    /// A validator answers these from the bank its commitment selects (`get_bank_with_config`),
+    /// so the value and the context slot are the finalized bank's, not the tip's.
+    #[test_case(false; "tower_bft")]
+    #[test_case(true; "alpenglow")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_answer_from_the_slot_their_commitment_names(alpenglow: bool) {
+        use crate::rpc::{
+            bank_data::{BankData, SurfpoolBankDataRpc},
+            minimal::{Minimal, SurfpoolMinimalRpc},
+        };
+
+        let features = if alpenglow {
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id())
+        } else {
+            surfpool_types::SvmFeatureConfig::new().disable(agave_feature_set::alpenglow::id())
+        };
+        let setup = TestSetup::new_with_features(SurfpoolFullRpc, features);
+        let locker = &setup.context.svm_locker;
+        for _ in 0..40 {
+            locker.confirm_current_block(&None).await.unwrap();
+        }
+        let ctx = || Some(setup.context.clone());
+        let finalized = Some(RpcContextConfig {
+            commitment: Some(CommitmentConfig::finalized()),
+            min_context_slot: None,
+        });
+        let finalized_slot = SurfpoolMinimalRpc.get_slot(ctx(), finalized).unwrap();
+        let tip_blockhash = locker.with_svm_reader(|svm| svm.latest_blockhash());
+
+        let epoch_info = SurfpoolMinimalRpc.get_epoch_info(ctx(), finalized).unwrap();
+        assert_eq!(
+            (epoch_info.absolute_slot, epoch_info.block_height),
+            (
+                finalized_slot,
+                SurfpoolMinimalRpc
+                    .get_block_height(ctx(), finalized)
+                    .unwrap()
+            )
+        );
+
+        let valid = setup
+            .rpc
+            .is_blockhash_valid(ctx(), tip_blockhash.to_string(), finalized)
+            .unwrap();
+        assert_eq!(valid.context.slot, finalized_slot);
+        assert_eq!(valid.value, alpenglow);
+        assert_eq!(
+            locker.get_latest_absolute_slot() - finalized_slot,
+            if alpenglow { 1 } else { 31 }
+        );
+
+        let payer = Keypair::new();
+        let tx = Transaction::new_signed_with_payer(
+            &[transfer(&payer.pubkey(), &Pubkey::new_unique(), 1)],
+            Some(&payer.pubkey()),
+            &[&payer],
+            tip_blockhash,
+        );
+        let simulated = setup
+            .rpc
+            .simulate_transaction(
+                ctx(),
+                BASE64_STANDARD.encode(bincode::serialize(&tx).unwrap()),
+                Some(RpcSimulateTransactionConfig {
+                    replace_recent_blockhash: true,
+                    encoding: Some(UiTransactionEncoding::Base64),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let latest = setup.rpc.get_latest_blockhash(ctx(), finalized).unwrap();
+        assert_eq!(
+            (
+                simulated.context.slot,
+                simulated.value.replacement_blockhash
+            ),
+            (finalized_slot, Some(latest.value))
+        );
+
+        let production = SurfpoolBankDataRpc
+            .get_block_production(
+                ctx(),
+                Some(solana_client::rpc_config::RpcBlockProductionConfig {
+                    commitment: Some(CommitmentConfig::finalized()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            (production.context.slot, production.value.range.last_slot),
+            (finalized_slot, finalized_slot)
+        );
+    }
+
+    /// Every method taking `minContextSlot` judges it against the slot its commitment names, and
+    /// reports that slot when it is not reached, as a validator's `get_bank_with_config` does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn min_context_slot_is_judged_against_the_slot_the_commitment_names() {
+        use crate::rpc::{
+            jito::{Jito, SurfpoolJitoRpc},
+            minimal::{Minimal, SurfpoolMinimalRpc},
+        };
+
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let ctx = || Some(setup.context.clone());
+        let processed = setup.context.svm_locker.get_latest_absolute_slot();
+        let confirmed = processed - 1;
+        let commitment = Some(CommitmentConfig::confirmed());
+        let min_context_slot = Some(confirmed + 1);
+        let context_config = Some(RpcContextConfig {
+            commitment,
+            min_context_slot,
+        });
+
+        let payer = Keypair::new();
+        let tx = Transaction::new_signed_with_payer(
+            &[transfer(&payer.pubkey(), &Pubkey::new_unique(), 1)],
+            Some(&payer.pubkey()),
+            &[&payer],
+            setup
+                .context
+                .svm_locker
+                .with_svm_reader(|svm| svm.latest_blockhash()),
+        );
+        let message = BASE64_STANDARD.encode(wincode::serialize(&tx.message).unwrap());
+        let tx = BASE64_STANDARD.encode(bincode::serialize(&tx).unwrap());
+        let send_config = RpcSendTransactionConfig {
+            encoding: Some(UiTransactionEncoding::Base64),
+            preflight_commitment: Some(CommitmentLevel::Confirmed),
+            min_context_slot,
+            ..Default::default()
+        };
+
+        let results = vec![
+            SurfpoolMinimalRpc
+                .get_epoch_info(ctx(), context_config)
+                .map(drop),
+            SurfpoolMinimalRpc
+                .get_block_height(ctx(), context_config)
+                .map(drop),
+            SurfpoolMinimalRpc
+                .get_transaction_count(ctx(), context_config)
+                .map(drop),
+            setup
+                .rpc
+                .get_inflation_reward(
+                    ctx(),
+                    vec![],
+                    Some(RpcEpochConfig {
+                        epoch: None,
+                        commitment,
+                        min_context_slot,
+                    }),
+                )
+                .await
+                .map(drop),
+            setup
+                .rpc
+                .send_transaction(
+                    ctx(),
+                    tx.clone(),
+                    Some(SurfpoolRpcSendTransactionConfig {
+                        base: send_config,
+                        skip_sig_verify: None,
+                    }),
+                )
+                .await
+                .map(drop),
+            setup
+                .rpc
+                .simulate_transaction(
+                    ctx(),
+                    tx.clone(),
+                    Some(RpcSimulateTransactionConfig {
+                        commitment,
+                        min_context_slot,
+                        encoding: Some(UiTransactionEncoding::Base64),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map(drop),
+            setup
+                .rpc
+                .get_blocks(ctx(), 0, None, context_config)
+                .await
+                .map(drop),
+            setup
+                .rpc
+                .get_blocks_with_limit(ctx(), 0, 1, context_config)
+                .await
+                .map(drop),
+            setup
+                .rpc
+                .get_signatures_for_address(
+                    ctx(),
+                    Pubkey::new_unique().to_string(),
+                    Some(RpcSignaturesForAddressConfig {
+                        commitment,
+                        min_context_slot,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map(drop),
+            setup
+                .rpc
+                .get_latest_blockhash(ctx(), context_config)
+                .map(drop),
+            setup
+                .rpc
+                .is_blockhash_valid(ctx(), Hash::default().to_string(), context_config)
+                .map(drop),
+            setup
+                .rpc
+                .get_fee_for_message(ctx(), message, context_config)
+                .map(drop),
+            setup
+                .rpc
+                .get_stake_minimum_delegation(ctx(), context_config)
+                .map(drop),
+        ];
+        let refused =
+            |context_slot| Err(RpcCustomError::MinContextSlotNotReached { context_slot }.into());
+        assert_eq!(results, vec![refused(confirmed); 13]);
+
+        // Bundles skip preflight, so they are judged against the processed slot.
+        let bundle = SurfpoolJitoRpc
+            .send_bundle(
+                ctx(),
+                vec![tx],
+                Some(RpcSendTransactionConfig {
+                    min_context_slot: Some(processed + 1),
+                    ..send_config
+                }),
+            )
+            .await
+            .map(drop);
+        assert_eq!(bundle, refused(processed));
     }
 }
